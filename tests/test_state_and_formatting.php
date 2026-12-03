@@ -50,12 +50,46 @@ TestHarness::test('saveState and loadState round-trip persisted state', function
 });
 
 TestHarness::test('loadState handles missing and corrupt state files gracefully', function (): void {
-    ['bot' => $bot, 'tmp' => $tmp] = TestHarness::createBot();
+    ['bot' => $bot, 'tmp' => $tmp, 'logger' => $logger] = TestHarness::createBot();
     TestHarness::call($bot, 'loadState');
     TestHarness::assertSame([], TestHarness::getProp($bot, 'knownChatIds'));
 
     file_put_contents($tmp . '/bot_state.json', '{invalid-json');
     TestHarness::call($bot, 'loadState');
     TestHarness::assertSame(0, TestHarness::getProp($bot, 'lastYtdlpVersionCheck'));
+    TestHarness::assertTrue($logger->hasMessage('error', 'Invalid JSON in state file'));
+});
+
+TestHarness::test('saveState caps notifiedTorrentIds and notifiedTorrHashes at 500 entries', function (): void {
+    ['bot' => $bot] = TestHarness::createBot();
+    $torrents = [];
+    $hashes = [];
+    for ($i = 0; $i < 550; $i++) {
+        $torrents["h_$i"] = $i;
+        $hashes[] = "ts_$i";
+    }
+    TestHarness::setProp($bot, 'notifiedTorrentIds', $torrents);
+    TestHarness::setProp($bot, 'notifiedTorrHashes', $hashes);
+    TestHarness::call($bot, 'saveState');
+    TestHarness::assertSame(500, count(TestHarness::getProp($bot, 'notifiedTorrentIds')));
+    TestHarness::assertSame(500, count(TestHarness::getProp($bot, 'notifiedTorrHashes')));
+});
+
+TestHarness::test('filterAccessibleDisks re-indexes disks and keeps default_disk_idx valid', function () use ($mock): void {
+    $mock->setRoutes([
+        'POST /tg/bot/sendMessage' => ['status' => 200, 'body' => json_encode(['ok' => true, 'result' => ['message_id' => 1]])],
+    ]);
+    $tmp = TestHarness::createTempDir();
+    $goodDisk = $tmp . '/good_disk';
+    mkdir($goodDisk, 0775, true);
+    ['bot' => $bot] = TestHarness::createBot([
+        'disks' => [$tmp . '/missing_disk', $goodDisk],
+        'default_disk_idx' => 0,
+    ], $mock->baseUrl);
+
+    TestHarness::call($bot, 'filterAccessibleDisks');
+    $cfg = TestHarness::getProp($bot, 'config');
+    TestHarness::assertSame([$goodDisk], $cfg['disks']);
+    TestHarness::assertSame(0, $cfg['default_disk_idx']);
 });
 

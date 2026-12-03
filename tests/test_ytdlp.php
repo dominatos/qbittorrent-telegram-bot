@@ -86,9 +86,12 @@ TestHarness::test('startYtdlpDownload, checkYtdlpProcesses, and reattachYtdlpPro
         'log_file' => $tmp . '/dead.log',
         'started' => time() - 10,
     ]]);
-    file_put_contents($tmp . '/dead.log', "ERROR: failed\n");
+    file_put_contents($tmp . '/dead.log', "ERROR: failed_[token]* `bad`\n");
     TestHarness::call($bot, 'reattachYtdlpProcesses');
     TestHarness::assertSame([], TestHarness::getProp($bot, 'ytdlpProcesses'));
+    $reqs = $mock->getRequests();
+    $last = end($reqs);
+    TestHarness::assertStringContains('failed\_\[token]\* \`bad\`', $last['post']['text'] ?? '');
 });
 
 TestHarness::test('CLI --version flag prints QBOT_VERSION and exits 0', function (): void {

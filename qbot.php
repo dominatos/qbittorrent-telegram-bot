@@ -4,7 +4,7 @@
 // https://github.com/dominatos/qbittorrent-telegram-bot
 declare(strict_types=1);
 
-const QBOT_VERSION = '1.2.29';
+const QBOT_VERSION = '1.2.30';
 const MAX_PENDING_LIMIT_ATTEMPTS = 5;
 
 if (php_sapi_name() !== 'cli') {
@@ -219,7 +219,7 @@ final class QBittorrentBot
             $this->logger->error("Failed to read state file: $stateFile. Error: " . ($error['message'] ?? 'Unknown'));
             return;
         }
-        $state = json_decode($raw, true);
+        $state = $this->decodeJsonArray($raw, "state file ($stateFile)");
         if (is_array($state)) {
             $tmp = $state['known_chats'] ?? [];
             $this->knownChatIds = is_array($tmp) ? $tmp : [];
@@ -304,6 +304,14 @@ final class QBittorrentBot
      */
     private function saveState(): void
     {
+        // Cap notification history to prevent unbounded state growth over long uptime
+        if (count($this->notifiedTorrentIds) > 500) {
+            $this->notifiedTorrentIds = array_slice($this->notifiedTorrentIds, -500, null, true);
+        }
+        if (count($this->notifiedTorrHashes) > 500) {
+            $this->notifiedTorrHashes = array_slice($this->notifiedTorrHashes, -500);
+        }
+
         $state = [
             'known_chats' => array_values(array_unique($this->knownChatIds)),
             'notified_torrents' => $this->notifiedTorrentIds,
@@ -354,6 +362,20 @@ final class QBittorrentBot
      * @return string The input text with MarkdownV1 special characters escaped.
      */
 
+    private function decodeJsonArray(string $raw, string $context): ?array
+    {
+        if (trim($raw) === '') {
+            return null;
+        }
+        try {
+            $decoded = json_decode($raw, true, 512, JSON_THROW_ON_ERROR);
+            return is_array($decoded) ? $decoded : null;
+        } catch (\JsonException $e) {
+            $this->logger->error("Invalid JSON in {$context}: " . $e->getMessage());
+            return null;
+        }
+    }
+
     private function escapeMarkdown(string $text): string
     {
         return str_replace(['_', '*', '[', '`'], ['\_', '\*', '\[', '\`'], $text);
@@ -383,7 +405,7 @@ final class QBittorrentBot
         ]);
         $res = curl_exec($ch);
         curl_close($ch);
-        $data = json_decode((string) $res, true);
+        $data = $this->decodeJsonArray((string) $res, "tgApiRequest($method)");
         if (!$data || !isset($data['ok']) || !$data['ok']) {
             $this->logger->error("tgApiRequest failed for method $method. Response: " . (string) $res);
             return null;
@@ -1034,7 +1056,26 @@ final class QBittorrentBot
 
             $this->tgSendMessage($chatId, "📥 Downloading file...", 'Markdown');
 
-            $local = __DIR__ . '/' . preg_replace('/[^a-zA-Z0-9\._\-]/', '_', $p['name']);
+            $tempDir = $this->config['temp_dir'] ?? sys_get_temp_dir();
+            if (!is_dir($tempDir)) {
+                @mkdir($tempDir, 0775, true);
+            }
+            $tempDirReal = realpath($tempDir);
+            $safeName = preg_replace('/[^a-zA-Z0-9\._\-]/', '_', basename((string) ($p['name'] ?? 'file')));
+            if ($safeName === '' || $safeName === '.' || $safeName === '..') {
+                $safeName = 'file_' . time();
+            }
+            if ($tempDirReal === false) {
+                $this->logger->error("Temp directory is not accessible: $tempDir");
+                $this->tgSendMessage($chatId, "❌ Failed to prepare temp directory.");
+                return;
+            }
+            $local = $tempDirReal . DIRECTORY_SEPARATOR . $safeName;
+            if (!str_starts_with($local, $tempDirReal . DIRECTORY_SEPARATOR)) {
+                $this->logger->error("Invalid local file path rejected: $local");
+                $this->tgSendMessage($chatId, "❌ Invalid file name.");
+                return;
+            }
             $fp = fopen($local, 'w+');
             if ($fp === false) {
                 $this->logger->error("Failed to open file for writing: $local");
@@ -1077,6 +1118,7 @@ final class QBittorrentBot
                     $msgText = "✅ Media saved to `{$dir}`";
                     $success = true;
                 } else {
+                    @unlink($local);
                     $msgText = "❌ Failed to move media file.";
                 }
             }
@@ -1270,7 +1312,7 @@ final class QBittorrentBot
         }
 
         $nodeCheck = shell_exec('PATH=' . escapeshellarg($env['PATH']) . ' node -v 2>&1');
-        $this->logger->info("Node check output: " . trim($nodeCheck));
+        $this->logger->info("Node check output: " . trim((string) $nodeCheck));
         $this->logger->info("PATH is: " . $env['PATH']);
 
         $proc = proc_open($cmd, $descriptors, $pipes, null, $env, ['bypass_shell' => true]);
@@ -1388,9 +1430,10 @@ final class QBittorrentBot
                         }
                     }
                 }
+                $safeError = $this->escapeMarkdown($errorDetail);
                 $this->tgSendMessage(
                     $proc['chat_id'],
-                    "❌ yt-dlp download failed.\nURL: `{$proc['url']}`$errorDetail",
+                    "❌ yt-dlp download failed.\nURL: `{$proc['url']}`$safeError",
                     'Markdown'
                 );
                 $this->logger->error("yt-dlp PID {$proc['pid']} failed. Log: {$proc['log_file']}");
@@ -1655,9 +1698,10 @@ final class QBittorrentBot
                         }
                     }
                 }
+                $safeError = $this->escapeMarkdown($errorDetail);
                 $this->tgSendMessage(
                     (int) $proc['chat_id'],
-                    "❌ yt-dlp download failed (detected after restart).\nURL: `{$proc['url']}`$errorDetail",
+                    "❌ yt-dlp download failed (detected after restart).\nURL: `{$proc['url']}`$safeError",
                     'Markdown'
                 );
                 $this->logger->error("yt-dlp PID $pid failed (post-restart). Log: {$proc['log_file']}");
@@ -1909,7 +1953,7 @@ final class QBittorrentBot
         } else {
             $this->logger->info("TorrServer responded with code $code");
         }
-        return json_decode((string) $res, true);
+        return $this->decodeJsonArray((string) $res, "torrServerRequest($endpoint)");
     }
 
     /**
@@ -2149,20 +2193,41 @@ final class QBittorrentBot
      * - deletes scheduled Telegram messages,
      * - expires pending download requests and notifies the requesting chat.
      */
-    public function run(): void
+    /**
+     * Removes inaccessible disks at boot, re-indexes the disk list, and keeps default_disk_idx valid.
+     */
+    private function filterAccessibleDisks(): void
     {
-        $this->logger->info("Bot v" . QBOT_VERSION . " started.");
-        
+        $allowedUserIds = is_array($this->config['allowed_user_ids'] ?? null)
+            ? $this->config['allowed_user_ids']
+            : [];
+        $accessible = [];
+        $defaultIdx = (int) ($this->config['default_disk_idx'] ?? 0);
+        $newDefaultIdx = 0;
+
         foreach ($this->config['disks'] as $idx => $disk) {
             if (!is_dir($disk) || !is_readable($disk) || !is_writable($disk)) {
                 $warning = "⚠️ Warning: Disk $disk is not accessible on boot. It has been excluded from choices.";
                 $this->logger->error($warning);
-                foreach ($this->config['allowed_user_ids'] as $adminId) {
+                foreach ($allowedUserIds as $adminId) {
                     $this->tgSendMessage((int) $adminId, $warning);
                 }
-                unset($this->config['disks'][$idx]);
+                continue;
             }
+            if ((int) $idx === $defaultIdx) {
+                $newDefaultIdx = count($accessible);
+            }
+            $accessible[] = $disk;
         }
+
+        $this->config['disks'] = $accessible;
+        $this->config['default_disk_idx'] = $newDefaultIdx;
+    }
+
+    public function run(): void
+    {
+        $this->logger->info("Bot v" . QBOT_VERSION . " started.");
+        $this->filterAccessibleDisks();
 
         while (true) {
             try {

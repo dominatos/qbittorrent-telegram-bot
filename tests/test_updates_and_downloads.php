@@ -180,6 +180,25 @@ TestHarness::test('handleTorrServerDownload builds magnet, edits message, and ts
     TestHarness::assertTrue(in_array($ignoreHash, TestHarness::getProp($bot, 'notifiedTorrHashes'), true));
 });
 
+TestHarness::test('finalizeDownload uses temp_dir and sanitizes dot/traversal filenames', function () use ($mock): void {
+    $mock->setRoutes([
+        'POST /tg/bot/getFile' => ['status' => 200, 'body' => json_encode(['ok' => true, 'result' => ['file_path' => 'docs/test.torrent']])],
+        'GET /tg/file/docs/test.torrent' => ['status' => 200, 'body' => 'd8:announce0:e'],
+        'POST /tg/bot/sendMessage' => ['status' => 200, 'body' => json_encode(['ok' => true, 'result' => ['message_id' => 70]])],
+        'POST /api/v2/torrents/add' => ['status' => 200, 'body' => 'Ok.'],
+    ]);
+    ['bot' => $bot, 'tmp' => $tmp] = TestHarness::createBot(['notification_cleanup_time' => 60], $mock->baseUrl);
+    TestHarness::setProp($bot, 'qbCookie', 'noauth');
+    TestHarness::setProp($bot, 'pendingDownloads', [
+        1001 => ['type' => 'file', 'file_id' => 'fid1', 'name' => '..', 'disk_idx' => 0, 'user_id' => 1001, 'expires' => time() + 300],
+    ]);
+
+    TestHarness::call($bot, 'finalizeDownload', [1001, $tmp . '/disk1/movies']);
+    $reqs = $mock->getRequests();
+    $lastSend = end($reqs);
+    TestHarness::assertStringContains('Torrent added', $lastSend['post']['text'] ?? '');
+});
+
 TestHarness::test('checkPendingLimits applies limit and clears entry when torrent appears', function () use ($mock): void {
     $mock->setRoutes([
         'GET /api/v2/torrents/info' => ['status' => 200, 'body' => json_encode([['hash' => 'lim1']])],
