@@ -4,7 +4,7 @@
 // https://github.com/dominatos/qbittorrent-telegram-bot
 declare(strict_types=1);
 
-const QBOT_VERSION = '1.2.30';
+const QBOT_VERSION = '1.2.31';
 const MAX_PENDING_LIMIT_ATTEMPTS = 5;
 
 if (php_sapi_name() !== 'cli') {
@@ -73,6 +73,8 @@ final class QBittorrentBot
     private array $ytdlpQueue = []; // ['url'=>string,'dir'=>string,'chat_id'=>int,'queued'=>int]
     /** @var string|null Active qBittorrent session SID cookie */
     private ?string $qbCookie = null;
+    /** @var int Unix timestamp until which qbLogin() skips retry attempts after auth failure or IP ban */
+    private int $qbLoginCooldownUntil = 0;
     /** @var array Map of torrent hash to attempt count and first-seen timestamp for retry logic */
     private array $pendingTorrents = []; // ['hash' => ['attempts' => 0, 'first_seen' => timestamp]]
 
@@ -516,6 +518,9 @@ final class QBittorrentBot
 
     private function qbLogin(): bool
     {
+        if (time() < $this->qbLoginCooldownUntil) {
+            return false;
+        }
         $this->logger->info("Attempting qBittorrent login at " . $this->config['qb_url']);
         $ch = curl_init($this->config['qb_url'] . '/api/v2/auth/login');
         curl_setopt_array($ch, [
@@ -542,6 +547,7 @@ final class QBittorrentBot
         // Extract session cookie first — qBittorrent may use SID= or QBT_SID_<port>= depending on version/config
         if (preg_match('/set-cookie:\s*((QBT_SID[^=]*|SID)=[^;\s]+)/i', $header, $matches)) {
             $this->qbCookie = $matches[1];
+            $this->qbLoginCooldownUntil = 0;
             $this->logger->info("qBittorrent login successful. Cookie set.");
             return true;
         }
@@ -549,16 +555,20 @@ final class QBittorrentBot
         // HTTP 204 with no session cookie means authentication is disabled (bypass mode)
         if ($code === 204) {
             $this->qbCookie = 'noauth';
+            $this->qbLoginCooldownUntil = 0;
             $this->logger->info("qBittorrent returned 204 with no session cookie — authentication bypass mode. Proceeding without cookie.");
             return true;
         }
 
         $body = substr((string) $resp, $headerSize);
         if (str_contains($body, 'Fails.')) {
-            $this->logger->error("qBittorrent login failed: Wrong username or password.");
-        } elseif (str_contains($body, 'Banned.')) {
-            $this->logger->error("qBittorrent login failed: IP banned due to too many failed attempts.");
+            $this->qbLoginCooldownUntil = time() + 60;
+            $this->logger->error("qBittorrent login failed: Wrong username or password. Backing off for 60s.");
+        } elseif (str_contains($body, 'Banned.') || $code === 403) {
+            $this->qbLoginCooldownUntil = time() + 300;
+            $this->logger->error("qBittorrent login failed: IP banned or forbidden (HTTP $code). Backing off for 300s.");
         } else {
+            $this->qbLoginCooldownUntil = time() + 60;
             $this->logger->error("qBittorrent login failed. HTTP Code: $code. Response: " . $body);
         }
         return false;
@@ -1897,7 +1907,10 @@ final class QBittorrentBot
                 $this->qbRequest('/api/v2/torrents/delete', ['hashes' => $t['hash'], 'deleteFiles' => 'false'], true);
                 $actionMsg = " (Removed from list)";
             } else {
-                $this->qbRequest('/api/v2/torrents/pause', ['hashes' => $t['hash']], true);
+                // qBittorrent 4.x uses /api/v2/torrents/pause; 5.0+ replaced it with /api/v2/torrents/stop
+                if ($this->qbRequest('/api/v2/torrents/pause', ['hashes' => $t['hash']], true) === null) {
+                    $this->qbRequest('/api/v2/torrents/stop', ['hashes' => $t['hash']], true);
+                }
                 $actionMsg = " (Paused)";
             }
 

@@ -280,7 +280,7 @@ chmod 644 data/bot_state.json
    - **Authentication is disabled** in qBittorrent (no session cookie is issued at all), or
    - **Some qBittorrent 5.x releases** return HTTP 204 with a `QBT_SID_<port>=` cookie instead of `SID=`, which older bot versions did not recognise.
 
-   **Recommended fix:** Upgrade the bot to v1.2.27+, which handles both cases correctly.
+   **Recommended fix:** Upgrade the bot to v1.2.31+, which handles qBittorrent 4.x and 5.x authentication (`SID=` / `QBT_SID_<port>=` / HTTP 204 bypass), `torrents/stop` fallback on 5.0+, and login backoff to prevent IP bans.
 
    **Workaround — auth disabled only (v1.2.25 and earlier):**
    If authentication is genuinely disabled and you cannot upgrade, enable it in qBittorrent:
@@ -295,9 +295,9 @@ chmod 644 data/bot_state.json
      ```
    - Restart the bot
 
-   > **Note:** If your qBittorrent authentication *is* enabled but uses a `QBT_SID_<port>=` session cookie (some 5.x releases), enabling authentication will not help — upgrade to v1.2.27+ instead.
+   > **Note:** If your qBittorrent authentication *is* enabled but uses a `QBT_SID_<port>=` session cookie (some 5.x releases), enabling authentication will not help — upgrade to v1.2.31+ instead.
 
-   > **v1.2.27+:** The bot inspects response headers for any session cookie (`SID=` or `QBT_SID_<port>=`) before checking the status code. HTTP 204 without a session cookie activates bypass mode; HTTP 204 with a cookie is treated as a normal authenticated session.
+   > **v1.2.31+:** The bot inspects response headers for any session cookie (`SID=` or `QBT_SID_<port>=`) before checking the status code (HTTP 204 without a cookie activates bypass mode), backs off after failed/banned login attempts (`60s`/`300s`), and falls back from `/api/v2/torrents/pause` to `/api/v2/torrents/stop` on qBittorrent 5.0+.
 
 ### Bot Not Responding
 

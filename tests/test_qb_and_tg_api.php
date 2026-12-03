@@ -58,6 +58,9 @@ TestHarness::test('qbLogin logs wrong credentials and IP ban failures', function
     ['bot' => $bot2, 'logger' => $logger2] = TestHarness::createBot([], $mock->baseUrl);
     TestHarness::assertFalse(TestHarness::call($bot2, 'qbLogin'));
     TestHarness::assertTrue($logger2->hasMessage('error', 'IP banned'));
+    $reqsBeforeCooldown = count($mock->getRequests());
+    TestHarness::assertFalse(TestHarness::call($bot2, 'qbLogin'));
+    TestHarness::assertSame($reqsBeforeCooldown, count($mock->getRequests()));
 });
 
 TestHarness::test('qbRequest handles GET JSON, POST 204, and single 403 re-login retry', function () use ($mock): void {
@@ -88,6 +91,28 @@ TestHarness::test('qbRequest handles GET JSON, POST 204, and single 403 re-login
 
     $pauseRes = TestHarness::call($bot, 'qbRequest', ['/api/v2/torrents/pause', ['hashes' => 'h1'], true]);
     TestHarness::assertSame('', $pauseRes);
+});
+
+TestHarness::test('checkTorrentCompletions falls back to torrents/stop when torrents/pause returns 404 (qBittorrent 5.x)', function () use ($mock): void {
+    $mock->setRoutes([
+        'GET /api/v2/torrents/info' => [
+            'status' => 200,
+            'body' => json_encode([['hash' => 'h5', 'name' => 'Debian']]),
+        ],
+        'POST /api/v2/torrents/pause' => ['status' => 404, 'body' => ''],
+        'POST /api/v2/torrents/stop' => ['status' => 200, 'body' => ''],
+        'POST /tg/bot/sendMessage' => ['status' => 200, 'body' => json_encode(['ok' => true, 'result' => ['message_id' => 1]])],
+    ]);
+    ['bot' => $bot] = TestHarness::createBot(['action_on_complete' => 'stop'], $mock->baseUrl);
+    TestHarness::setProp($bot, 'qbCookie', 'QBT_SID_18080=abc');
+    TestHarness::setProp($bot, 'knownChatIds', [1001]);
+
+    TestHarness::call($bot, 'checkTorrentCompletions');
+
+    $paths = array_map(fn(array $r): string => $r['method'] . ' ' . $r['uri'], $mock->getRequests());
+    TestHarness::assertTrue(in_array('POST /api/v2/torrents/pause', $paths, true));
+    TestHarness::assertTrue(in_array('POST /api/v2/torrents/stop', $paths, true));
+    TestHarness::assertTrue(isset(TestHarness::getProp($bot, 'notifiedTorrentIds')['h5']));
 });
 
 TestHarness::test('tgApiRequest, tgSendMessage, and tgSendPhoto parse Telegram responses', function () use ($mock): void {
