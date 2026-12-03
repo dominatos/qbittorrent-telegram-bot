@@ -288,18 +288,27 @@ final class TestHarness
     public static function call(QBittorrentBot $bot, string $method, array $args = []): mixed
     {
         $rm = new ReflectionMethod(QBittorrentBot::class, $method);
+        if (PHP_VERSION_ID < 80100) {
+            $rm->setAccessible(true);
+        }
         return $rm->invokeArgs($bot, $args);
     }
 
     public static function getProp(QBittorrentBot $bot, string $prop): mixed
     {
         $rp = new ReflectionProperty(QBittorrentBot::class, $prop);
+        if (PHP_VERSION_ID < 80100) {
+            $rp->setAccessible(true);
+        }
         return $rp->getValue($bot);
     }
 
     public static function setProp(QBittorrentBot $bot, string $prop, mixed $val): void
     {
         $rp = new ReflectionProperty(QBittorrentBot::class, $prop);
+        if (PHP_VERSION_ID < 80100) {
+            $rp->setAccessible(true);
+        }
         $rp->setValue($bot, $val);
     }
 

@@ -72,9 +72,15 @@ TestHarness::test('startYtdlpDownload, checkYtdlpProcesses, and reattachYtdlpPro
     $res = TestHarness::call($bot, 'startYtdlpDownload', ['https://youtu.be/abc', $outDir, 1001, 'video']);
     TestHarness::assertTrue($res === true, 'Expected startYtdlpDownload to return true');
 
-    // Wait briefly for the stub process to exit and be reaped by checkYtdlpProcesses
-    usleep(200000);
-    TestHarness::call($bot, 'checkYtdlpProcesses');
+    // Poll checkYtdlpProcesses until the stub process exits and is reaped or deadline expires
+    $deadline = microtime(true) + 2.0;
+    do {
+        TestHarness::call($bot, 'checkYtdlpProcesses');
+        if (TestHarness::getProp($bot, 'ytdlpProcesses') === []) {
+            break;
+        }
+        usleep(20000);
+    } while (microtime(true) < $deadline);
     TestHarness::assertSame([], TestHarness::getProp($bot, 'ytdlpProcesses'));
 
     // reattachYtdlpProcesses cleans up dead PIDs

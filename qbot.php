@@ -4,7 +4,7 @@
 // https://github.com/dominatos/qbittorrent-telegram-bot
 declare(strict_types=1);
 
-const QBOT_VERSION = '1.2.31';
+const QBOT_VERSION = '1.2.32';
 const MAX_PENDING_LIMIT_ATTEMPTS = 5;
 
 if (php_sapi_name() !== 'cli') {
@@ -1071,16 +1071,17 @@ final class QBittorrentBot
                 @mkdir($tempDir, 0775, true);
             }
             $tempDirReal = realpath($tempDir);
-            $safeName = preg_replace('/[^a-zA-Z0-9\._\-]/', '_', basename((string) ($p['name'] ?? 'file')));
-            if ($safeName === '' || $safeName === '.' || $safeName === '..') {
-                $safeName = 'file_' . time();
+            $destName = preg_replace('/[^a-zA-Z0-9\._\- ]/', '_', basename((string) ($p['name'] ?? 'file')));
+            if ($destName === '' || $destName === '.' || $destName === '..') {
+                $destName = 'file_' . time();
             }
+            $stagingName = 'qbot_' . bin2hex(random_bytes(4)) . '_' . str_replace(' ', '_', $destName);
             if ($tempDirReal === false) {
                 $this->logger->error("Temp directory is not accessible: $tempDir");
                 $this->tgSendMessage($chatId, "❌ Failed to prepare temp directory.");
                 return;
             }
-            $local = $tempDirReal . DIRECTORY_SEPARATOR . $safeName;
+            $local = $tempDirReal . DIRECTORY_SEPARATOR . $stagingName;
             if (!str_starts_with($local, $tempDirReal . DIRECTORY_SEPARATOR)) {
                 $this->logger->error("Invalid local file path rejected: $local");
                 $this->tgSendMessage($chatId, "❌ Invalid file name.");
@@ -1123,7 +1124,7 @@ final class QBittorrentBot
                 }
                 @unlink($local);
             } else {
-                $dest = $dir . '/' . basename($local);
+                $dest = $dir . '/' . $destName;
                 if (@rename($local, $dest) || (@copy($local, $dest) && @unlink($local))) {
                     $msgText = "✅ Media saved to `{$dir}`";
                     $success = true;
@@ -1502,10 +1503,42 @@ final class QBittorrentBot
     {
         $path = getenv('PATH') ?: '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
         $cmd = 'PATH=' . escapeshellarg($path) . ' ' . escapeshellarg($binary) . ' --version 2>&1';
-        $output = shell_exec($cmd);
-        if (!is_string($output)) {
+        $proc = @proc_open($cmd, [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+        if (!is_resource($proc)) {
             return null;
         }
+        fclose($pipes[0]);
+        stream_set_blocking($pipes[1], false);
+        stream_set_blocking($pipes[2], false);
+
+        $output = '';
+        $deadline = microtime(true) + 5.0;
+        while (true) {
+            $chunk = stream_get_contents($pipes[1]);
+            if (is_string($chunk) && $chunk !== '') {
+                $output .= $chunk;
+            }
+            $status = proc_get_status($proc);
+            if (!$status['running']) {
+                break;
+            }
+            if (microtime(true) >= $deadline) {
+                @proc_terminate($proc, 9);
+                fclose($pipes[1]);
+                fclose($pipes[2]);
+                proc_close($proc);
+                return null;
+            }
+            usleep(20000);
+        }
+        $tail = stream_get_contents($pipes[1]);
+        if (is_string($tail) && $tail !== '') {
+            $output .= $tail;
+        }
+        fclose($pipes[1]);
+        fclose($pipes[2]);
+        proc_close($proc);
+
         if (preg_match('/\b(\d{4}\.\d{2}\.\d{2}(?:\.\d+)?)\b/', $output, $m)) {
             return $m[1];
         }
@@ -1619,11 +1652,12 @@ final class QBittorrentBot
             }
         }
 
+        $escapedTarget = escapeshellarg($targetPath);
         $message = $head . "\n\n" . $versions . "\n\n"
             . "Update (copy/paste):\n"
-            . "sudo wget -q https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -O {$targetPath}\n"
-            . "sudo chmod a+rx {$targetPath}\n"
-            . "{$targetPath} --version\n\n"
+            . "sudo wget -q https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -O {$escapedTarget}\n"
+            . "sudo chmod a+rx {$escapedTarget}\n"
+            . "{$escapedTarget} --version\n\n"
             . "Then retry the download from Telegram.";
 
         $allowedUserIds = is_array($this->config['allowed_user_ids'] ?? null)
@@ -2170,6 +2204,11 @@ final class QBittorrentBot
         foreach ($this->pendingLimits as $hash => $limitData) {
             $nextAttempt = $limitData['next_attempt'] ?? 0;
             if (time() < $nextAttempt) {
+                continue;
+            }
+            if ($this->qbCookie === null && time() < $this->qbLoginCooldownUntil) {
+                $this->pendingLimits[$hash]['next_attempt'] = $this->qbLoginCooldownUntil;
+                $changed = true;
                 continue;
             }
             $this->pendingLimits[$hash]['attempts']++;

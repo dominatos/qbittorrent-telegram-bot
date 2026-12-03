@@ -115,6 +115,24 @@ TestHarness::test('checkTorrentCompletions falls back to torrents/stop when torr
     TestHarness::assertTrue(isset(TestHarness::getProp($bot, 'notifiedTorrentIds')['h5']));
 });
 
+TestHarness::test('checkPendingLimits defers without incrementing attempts during qbLoginCooldownUntil', function () use ($mock): void {
+    $mock->setRoutes([]);
+    ['bot' => $bot] = TestHarness::createBot([], $mock->baseUrl);
+    $cooldownUntil = time() + 120;
+    TestHarness::setProp($bot, 'qbCookie', null);
+    TestHarness::setProp($bot, 'qbLoginCooldownUntil', $cooldownUntil);
+    TestHarness::setProp($bot, 'pendingLimits', [
+        'lim_cool' => ['limit' => 500000, 'attempts' => 0, 'next_attempt' => 0],
+    ]);
+
+    TestHarness::call($bot, 'checkPendingLimits');
+
+    $limits = TestHarness::getProp($bot, 'pendingLimits');
+    TestHarness::assertSame(0, $limits['lim_cool']['attempts']);
+    TestHarness::assertSame($cooldownUntil, $limits['lim_cool']['next_attempt']);
+    TestHarness::assertSame([], $mock->getRequests());
+});
+
 TestHarness::test('tgApiRequest, tgSendMessage, and tgSendPhoto parse Telegram responses', function () use ($mock): void {
     $mock->setRoutes([
         'POST /tg/bot/sendMessage' => [
