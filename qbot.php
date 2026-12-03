@@ -4,7 +4,7 @@
 // https://github.com/dominatos/qbittorrent-telegram-bot
 declare(strict_types=1);
 
-const QBOT_VERSION = '1.2.28';
+const QBOT_VERSION = '1.2.29';
 const MAX_PENDING_LIMIT_ATTEMPTS = 5;
 
 if (php_sapi_name() !== 'cli') {
@@ -86,6 +86,8 @@ final class QBittorrentBot
     private array $pendingLimits = [];
     /** @var int Timestamp of the last state file persistence */
     private int $lastSave = 0;
+    /** @var int Timestamp of the last yt-dlp version check */
+    private int $lastYtdlpVersionCheck = 0;
     /** @var int Consecutive failure count for TorrServer requests */
     private int $torrServerFailCount = 0;
     /** @var LoggerInterface Logger instance for recording system events */
@@ -247,6 +249,14 @@ final class QBittorrentBot
                 $this->pendingLimits = [];
             }
 
+            // Restore yt-dlp version-check timestamp (backward-compatible: key may be absent)
+            $ytv = $state['ytdlp_version_check'] ?? [];
+            if (is_array($ytv)) {
+                $this->lastYtdlpVersionCheck = isset($ytv['last_check']) && is_numeric($ytv['last_check'])
+                    ? (int) $ytv['last_check']
+                    : 0;
+            }
+
             // Restore yt-dlp processes (backward-compatible: key may be absent)
             $tmp = $state['ytdlp_queue'] ?? [];
             $this->ytdlpQueue = is_array($tmp) ? $tmp : [];
@@ -306,6 +316,9 @@ final class QBittorrentBot
             }, $this->ytdlpProcesses),
             'ytdlp_queue' => $this->ytdlpQueue,
             'pendingLimits' => $this->pendingLimits,
+            'ytdlp_version_check' => [
+                'last_check' => $this->lastYtdlpVersionCheck
+            ],
             'timestamp' => time()
         ];
         $stateFile = $this->config['state_file'] ?? __DIR__ . '/data/bot_state.json';
@@ -1427,6 +1440,148 @@ final class QBittorrentBot
     }
 
     /**
+     * Reads the installed yt-dlp version from the configured binary.
+     *
+     * @param string $binary Configured yt-dlp binary path or command name.
+     * @return string|null Installed version (e.g. "2026.08.19"), or null if it cannot be determined.
+     */
+    private function getYtdlpInstalledVersion(string $binary): ?string
+    {
+        $path = getenv('PATH') ?: '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
+        $cmd = 'PATH=' . escapeshellarg($path) . ' ' . escapeshellarg($binary) . ' --version 2>&1';
+        $output = shell_exec($cmd);
+        if (!is_string($output)) {
+            return null;
+        }
+        if (preg_match('/\b(\d{4}\.\d{2}\.\d{2}(?:\.\d+)?)\b/', $output, $m)) {
+            return $m[1];
+        }
+        return null;
+    }
+
+    /**
+     * Fetches the latest stable yt-dlp release version from the GitHub API.
+     *
+     * @return string|null Latest stable version (e.g. "2026.11.23"), or null on network/API failure.
+     */
+    private function getYtdlpLatestVersion(): ?string
+    {
+        $ch = curl_init('https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest');
+        if ($ch === false) {
+            return null;
+        }
+        curl_setopt_array($ch, [
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_FOLLOWLOCATION => true,
+            CURLOPT_CONNECTTIMEOUT => 5,
+            CURLOPT_TIMEOUT => 10,
+            CURLOPT_USERAGENT => 'qbot/' . QBOT_VERSION,
+            CURLOPT_HTTPHEADER => ['Accept: application/vnd.github+json']
+        ]);
+        $res = curl_exec($ch);
+        $httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        curl_close($ch);
+        if (!is_string($res) || $httpCode < 200 || $httpCode >= 300) {
+            return null;
+        }
+        try {
+            $data = json_decode($res, true, 512, JSON_THROW_ON_ERROR);
+        } catch (\JsonException $e) {
+            $this->logger->warning('yt-dlp version check: invalid JSON from GitHub API: ' . $e->getMessage());
+            return null;
+        }
+        $tag = is_array($data) ? ($data['tag_name'] ?? null) : null;
+        if (is_string($tag) && preg_match('/\b(\d{4}\.\d{2}\.\d{2}(?:\.\d+)?)\b/', $tag, $m)) {
+            return $m[1];
+        }
+        return null;
+    }
+
+    /**
+     * Checks the installed yt-dlp version and notifies allowed users when it is missing or outdated.
+     *
+     * The check is skipped entirely when yt-dlp is disabled. If the GitHub API is unavailable,
+     * a 90-day age fallback is used. The bot only sends update commands for manual copy/paste;
+     * it never executes them.
+     */
+    private function checkYtdlpVersion(): void
+    {
+        if (!($this->config['ytdlp_enabled'] ?? false)) {
+            return;
+        }
+
+        $binary = $this->config['ytdlp_binary'] ?? 'yt-dlp';
+        $installed = $this->getYtdlpInstalledVersion($binary);
+        $latest = $this->getYtdlpLatestVersion();
+        $targetPath = strpos($binary, DIRECTORY_SEPARATOR) !== false ? $binary : '/usr/local/bin/yt-dlp';
+
+        if ($latest === null) {
+            $this->logger->warning("yt-dlp version check: could not fetch latest release from GitHub.");
+            if ($installed === null) {
+                $this->notifyYtdlpUpdate($targetPath, null, null, true);
+                return;
+            }
+            $installedDate = str_replace('.', '-', substr($installed, 0, 10));
+            $installedTs = strtotime($installedDate . ' UTC');
+            if ($installedTs !== false && (time() - $installedTs) > (90 * 86400)) {
+                $this->notifyYtdlpUpdate($targetPath, $installed, null, false);
+            }
+            return;
+        }
+
+        if ($installed === null) {
+            $this->logger->warning("yt-dlp version check: binary '$binary' is missing or not executable.");
+            $this->notifyYtdlpUpdate($targetPath, null, $latest, true);
+            return;
+        }
+
+        if (version_compare($installed, $latest, '<')) {
+            $this->logger->warning("yt-dlp version check: installed $installed is older than latest $latest.");
+            $this->notifyYtdlpUpdate($targetPath, $installed, $latest, false);
+        } else {
+            $this->logger->info("yt-dlp version check: installed $installed is up to date (latest $latest).");
+        }
+    }
+
+    /**
+     * Sends yt-dlp update instructions to every allowed user.
+     *
+     * @param string $targetPath Binary path used in the copy/paste commands.
+     * @param string|null $installed Installed version, or null when the binary is missing.
+     * @param string|null $latest Latest version, or null when it could not be fetched.
+     * @param bool $missing True when the binary is missing or not executable.
+     */
+    private function notifyYtdlpUpdate(string $targetPath, ?string $installed, ?string $latest, bool $missing): void
+    {
+        if ($missing) {
+            $head = "⚠️ yt-dlp is missing or not executable.";
+            $versions = "Expected binary: {$targetPath}";
+        } else {
+            $head = "⚠️ yt-dlp is outdated.";
+            $versions = "Installed: " . ($installed ?? 'unknown');
+            if ($latest !== null) {
+                $versions .= "\nLatest:    {$latest}";
+            } else {
+                $versions .= "\nInstalled version is older than 90 days.";
+            }
+        }
+
+        $message = $head . "\n\n" . $versions . "\n\n"
+            . "Update (copy/paste):\n"
+            . "sudo wget -q https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -O {$targetPath}\n"
+            . "sudo chmod a+rx {$targetPath}\n"
+            . "{$targetPath} --version\n\n"
+            . "Then retry the download from Telegram.";
+
+        $allowedUserIds = is_array($this->config['allowed_user_ids'] ?? null)
+            ? $this->config['allowed_user_ids']
+            : [];
+        foreach ($allowedUserIds as $adminId) {
+            $this->tgSendMessage((int) $adminId, $message);
+        }
+    }
+
+    /**
      * Reattaches persisted yt-dlp jobs and reconciles their outcomes after a restart.
      *
      * Iterates tracked yt-dlp entries restored from state: if a recorded job's process is still running, keeps it under monitoring;
@@ -2029,6 +2184,15 @@ final class QBittorrentBot
                 }
                 $this->checkPendingLimits();
                 $this->checkYtdlpProcesses();
+                $ytdlpCheckInterval = (int) ($this->config['ytdlp_version_check_interval'] ?? 604800);
+                if (($this->config['ytdlp_enabled'] ?? false)
+                    && $ytdlpCheckInterval > 0
+                    && $now - $this->lastYtdlpVersionCheck >= $ytdlpCheckInterval
+                ) {
+                    $this->checkYtdlpVersion();
+                    $this->lastYtdlpVersionCheck = $now;
+                    $this->lastSave = 0;
+                }
                 if ($now - $this->lastSave >= $this->config['state_save_interval']) {
                     $this->saveState();
                     $this->lastSave = $now;
@@ -2055,17 +2219,19 @@ final class QBittorrentBot
     }
 }
 
-$opts = getopt('v', ['version']);
-if (isset($opts['v']) || isset($opts['version'])) {
-    echo "QBittorrent Telegram Bot v" . QBOT_VERSION . "\n";
-    exit(0);
-}
+if (!defined('QBOT_LIBRARY_ONLY')) {
+    $opts = getopt('v', ['version']);
+    if (isset($opts['v']) || isset($opts['version'])) {
+        echo "QBittorrent Telegram Bot v" . QBOT_VERSION . "\n";
+        exit(0);
+    }
 
-try {
-    (new QBittorrentBot())->run();
-} catch (Throwable $e) {
-    error_log($e->getMessage());
-    exit(1);
+    try {
+        (new QBittorrentBot())->run();
+    } catch (Throwable $e) {
+        error_log($e->getMessage());
+        exit(1);
+    }
 }
 
 

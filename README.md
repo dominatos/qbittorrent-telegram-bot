@@ -13,6 +13,7 @@ A lightweight, self-hosted Telegram bot for managing qBittorrent downloads. Send
 
 - 📥 **Add Torrents**: Send magnet links or `.torrent` files
 - 🎬 **yt-dlp Downloads**: Send YouTube/Vimeo/Twitter/etc. URLs for direct video or audio downloads. See the [yt-dlp Setup Guide](README-yt-dlp.md) for important configuration steps.
+- 🔔 **yt-dlp Update Alerts**: A weekly check notifies allowed users when the yt-dlp binary is missing or outdated, including copy/paste update commands.
 - 📁 **Smart Organization**: Interactive disk selection showing **Available Space**
 - 📊 **Status Tracking**: Real-time download monitoring with `/status`
 - 🔔 **Notifications**: Automatic alerts on completion
@@ -194,6 +195,7 @@ The bot supports downloading videos and extracting audio from YouTube, Vimeo, Tw
 ```php
     'ytdlp_enabled' => true,
     'ytdlp_binary' => 'yt-dlp',
+    'ytdlp_version_check_interval' => 604800, // 7 days (0 = disabled; only when ytdlp_enabled is true)
     'ytdlp_format' => 'bestvideo[height<=1080]+bestaudio/best[height<=1080]',
     'ytdlp_extra_args' => [
         // '--cookies', __DIR__ . '/data/cookies.txt',
@@ -335,6 +337,17 @@ If you deleted `data/bot_state.json` or started the bot with a fresh state, the 
 **Fix**: Send `/status` (or any message) to the bot in Telegram. This registers your chat ID. TorrServer notifications will work on the next polling cycle.
 
 
+## 🧪 Testing
+
+Run the syntax check and offline QA suite:
+
+```bash
+php -l qbot.php
+php tests/run.php
+```
+
+See [TESTING.md](TESTING.md) for manual qBittorrent 4.x / 5.2+ integration scenarios.
+
 ## 📁 Project Structure
 
 ```
@@ -344,10 +357,14 @@ qbot/
 ├── config.php.example        # Configuration template
 ├── Dockerfile                # Alpine-based container
 ├── docker-compose.yml        # Docker orchestration
+├── tests/                    # Offline QA suite (php tests/run.php)
 ├── data/                     # State and logs (auto-generated)
 │   ├── bot_state.json
 │   └── bot.log
-└── qtg-torrent-bot.service   # Systemd unit file
+├── qtg-torrent-bot.service   # Systemd unit file
+├── README.md                 # Main documentation
+├── README-yt-dlp.md          # yt-dlp setup guide
+└── TESTING.md                # Testing guide
 ```
 
 ## 📄 License

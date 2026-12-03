@@ -32,6 +32,16 @@ sudo wget https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -O /u
 sudo chmod a+rx /usr/local/bin/yt-dlp
 ```
 
+## Automatic Version Check
+When `ytdlp_enabled` is `true`, the bot checks the installed `yt-dlp` version every 7 days. If the binary is missing or older than the latest stable release, all allowed Telegram users receive a notification with copy/paste update commands.
+
+The check can be tuned in `config.php`:
+```php
+    'ytdlp_version_check_interval' => 604800, // 7 days (0 = disabled)
+```
+
+The bot never runs the update itself. It only sends the commands, so the server administrator stays in control. The check requires outbound access to `api.github.com`.
+
 ## Bot Configuration (`config.php`)
 In your `config.php`, ensure the yt-dlp feature is enabled and pointing to the manual binary you just installed:
 

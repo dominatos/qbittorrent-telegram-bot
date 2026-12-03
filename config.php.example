@@ -76,6 +76,7 @@ return [
     'ytdlp_enabled' => false,
     'ytdlp_max_concurrent' => 2, // Maximum concurrent yt-dlp downloads (0 = unlimited)
     'ytdlp_binary' => 'yt-dlp',
+    'ytdlp_version_check_interval' => 604800, // Weekly check (0 = disabled; only runs when ytdlp_enabled is true)
     'ytdlp_format' => 'bestvideo[height<=1080]+bestaudio/best[height<=1080]', // yt-dlp format selection
     // Additional yt-dlp arguments. For YouTube, cookies and JS challenge solvers are highly recommended:
     'ytdlp_extra_args' => [
