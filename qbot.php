@@ -4,7 +4,7 @@
 // https://github.com/dominatos/qbittorrent-telegram-bot
 declare(strict_types=1);
 
-const QBOT_VERSION = '1.2.35';
+const QBOT_VERSION = '1.2.36';
 const MAX_PENDING_LIMIT_ATTEMPTS = 5;
 
 if (php_sapi_name() !== 'cli') {
@@ -118,6 +118,9 @@ final class QBittorrentBot
             if (!isset($this->config[$key])) {
                 die("Error: Missing required config key: '$key'. Check config.php.\n");
             }
+        }
+        if (!is_array($this->config['allowed_user_ids']) || $this->config['allowed_user_ids'] === []) {
+            die("Error: 'allowed_user_ids' must be a non-empty array of Telegram user IDs. Check config.php.\n");
         }
 
         $this->apiBase = [
@@ -1929,7 +1932,8 @@ final class QBittorrentBot
      * - `remove` / `delete`: remove torrent without deleting files,
      * - any other value: pause the torrent.
      *
-     * After performing the action, a "Finished" message containing the torrent name is sent to every known chat, the torrent hash is added to the bot's notified list, and state is persisted.
+     * After performing the action, a "Finished" message containing the torrent name is sent to every known chat.
+     * The torrent hash is added to the bot's notified list and state is persisted only when at least one delivery succeeds.
      */
     private function checkTorrentCompletions(): void
     {
@@ -1945,6 +1949,10 @@ final class QBittorrentBot
         $torrents = $this->qbRequest('/api/v2/torrents/info', ['filter' => 'completed']);
         if (!is_array($torrents))
             return;
+        if (empty($this->knownChatIds)) {
+            $this->logger->warning("checkTorrentCompletions: no known chats configured; skipping completion notifications and actions.");
+            return;
+        }
         foreach ($torrents as $t) {
             if (isset($this->notifiedTorrentIds[$t['hash']]))
                 continue;
@@ -1965,13 +1973,20 @@ final class QBittorrentBot
                 $actionMsg = " (Paused)";
             }
 
+            $delivered = false;
             foreach ($this->knownChatIds as $cid) {
                 $safeName = $this->escapeMarkdown($t['name']);
                 $safeActionMsg = $this->escapeMarkdown($actionMsg);
-                $this->tgSendMessage($cid, "✅ *Finished:* `{$safeName}`{$safeActionMsg}", 'Markdown');
+                if ($this->tgSendMessage($cid, "✅ *Finished:* `{$safeName}`{$safeActionMsg}", 'Markdown') !== null) {
+                    $delivered = true;
+                }
             }
-            $this->notifiedTorrentIds[$t['hash']] = time();
-            $this->saveState();
+            if ($delivered) {
+                $this->notifiedTorrentIds[$t['hash']] = time();
+                $this->saveState();
+            } else {
+                $this->logger->error("Failed to notify any chat for completed torrent {$t['hash']}; will retry next poll.");
+            }
         }
     }
 

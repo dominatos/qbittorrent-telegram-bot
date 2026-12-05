@@ -115,6 +115,39 @@ TestHarness::test('checkTorrentCompletions notifies once per completed hash and 
     TestHarness::assertTrue(isset($notified['done1']));
 });
 
+TestHarness::test('checkTorrentCompletions does not mark notified when all deliveries fail', function () use ($mock): void {
+    $mock->setRoutes([
+        'GET /api/v2/torrents/info' => [
+            'status' => 200,
+            'body' => json_encode([['hash' => 'done2', 'name' => 'Film', 'progress' => 1, 'completion_on' => time() - 10, 'save_path' => '/downloads']]),
+        ],
+        'POST /tg/bot/sendMessage' => ['status' => 500, 'body' => ''],
+    ]);
+    ['bot' => $bot] = TestHarness::createBot([], $mock->baseUrl);
+    TestHarness::setProp($bot, 'qbCookie', 'noauth');
+    TestHarness::setProp($bot, 'knownChatIds', [1001, 1002]);
+
+    TestHarness::call($bot, 'checkTorrentCompletions');
+    $notified = TestHarness::getProp($bot, 'notifiedTorrentIds');
+    TestHarness::assertFalse(isset($notified['done2']));
+});
+
+TestHarness::test('checkTorrentCompletions skips when no known chats', function () use ($mock): void {
+    $mock->setRoutes([
+        'GET /api/v2/torrents/info' => [
+            'status' => 200,
+            'body' => json_encode([['hash' => 'done3', 'name' => 'Film', 'progress' => 1, 'completion_on' => time() - 10, 'save_path' => '/downloads']]),
+        ],
+    ]);
+    ['bot' => $bot] = TestHarness::createBot([], $mock->baseUrl);
+    TestHarness::setProp($bot, 'qbCookie', 'noauth');
+    TestHarness::setProp($bot, 'knownChatIds', []);
+
+    TestHarness::call($bot, 'checkTorrentCompletions');
+    $notified = TestHarness::getProp($bot, 'notifiedTorrentIds');
+    TestHarness::assertSame([], $notified);
+});
+
 TestHarness::test('checkTorrServer, handleTorrServerDownload, and deleteOtherTorrServerMessages work end-to-end', function () use ($mock): void {
     $mock->setRoutes([
         'POST /torrents' => [
