@@ -199,6 +199,23 @@ TestHarness::test('finalizeDownload uses temp_dir and sanitizes dot/traversal fi
     TestHarness::assertStringContains('Torrent added', $lastSend['post']['text'] ?? '');
 });
 
+TestHarness::test('finalizeDownload reports destination directory creation failure', function () use ($mock): void {
+    $mock->setRoutes([
+        'POST /tg/bot/sendMessage' => ['status' => 200, 'body' => json_encode(['ok' => true, 'result' => ['message_id' => 71]])],
+    ]);
+    ['bot' => $bot, 'tmp' => $tmp] = TestHarness::createBot([], $mock->baseUrl);
+    TestHarness::setProp($bot, 'pendingDownloads', [
+        1001 => ['type' => 'magnet', 'magnet' => 'magnet:?xt=urn:btih:abc', 'disk_idx' => 0, 'user_id' => 1001, 'expires' => time() + 300],
+    ]);
+
+    $blocker = $tmp . '/not-a-dir';
+    file_put_contents($blocker, 'x');
+    TestHarness::call($bot, 'finalizeDownload', [1001, $blocker . '/sub']);
+
+    $lastSend = end($mock->getRequests());
+    TestHarness::assertStringContains('Failed to create destination directory', $lastSend['post']['text'] ?? '');
+});
+
 TestHarness::test('checkPendingLimits applies limit and clears entry when torrent appears', function () use ($mock): void {
     $mock->setRoutes([
         'GET /api/v2/torrents/info' => ['status' => 200, 'body' => json_encode([['hash' => 'lim1']])],

@@ -4,7 +4,7 @@
 // https://github.com/dominatos/qbittorrent-telegram-bot
 declare(strict_types=1);
 
-const QBOT_VERSION = '1.2.34';
+const QBOT_VERSION = '1.2.35';
 const MAX_PENDING_LIMIT_ATTEMPTS = 5;
 
 if (php_sapi_name() !== 'cli') {
@@ -1018,8 +1018,11 @@ final class QBittorrentBot
             return;
         unset($this->pendingDownloads[$chatId]);
 
-        if (!is_dir($dir))
-            @mkdir($dir, 0775, true);
+        if (!is_dir($dir) && !mkdir($dir, 0775, true) && !is_dir($dir)) {
+            $this->logger->error("Failed to create destination directory: $dir");
+            $this->tgSendMessage($chatId, "❌ Failed to create destination directory. Check permissions.");
+            return;
+        }
 
         $msgText = "";
         $success = false;
