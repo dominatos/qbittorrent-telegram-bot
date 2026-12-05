@@ -4,7 +4,7 @@
 // https://github.com/dominatos/qbittorrent-telegram-bot
 declare(strict_types=1);
 
-const QBOT_VERSION = '1.2.32';
+const QBOT_VERSION = '1.2.33';
 const MAX_PENDING_LIMIT_ATTEMPTS = 5;
 
 if (php_sapi_name() !== 'cli') {
@@ -593,7 +593,7 @@ final class QBittorrentBot
             return null;
         }
         $url = $this->config['qb_url'] . $endpoint;
-        $this->logger->info("qbRequest: $endpoint " . ($isPost ? "POST" : "GET") . " params: " . json_encode($params));
+        $this->logger->info("qbRequest: $endpoint " . ($isPost ? "POST" : "GET") . " keys: " . implode(',', array_keys($params)));
 
         $ch = curl_init($url . (!$isPost ? '?' . http_build_query($params) : ''));
         $curlOpts = [

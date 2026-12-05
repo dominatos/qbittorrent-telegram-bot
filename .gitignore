@@ -15,6 +15,7 @@ history.txt
 update.sh
 
 tofix.md
+tofix-helper.py
 fix.txt
 .mimocode/.cron-lock
 review.md
