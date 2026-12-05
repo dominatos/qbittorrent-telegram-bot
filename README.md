@@ -13,6 +13,7 @@ A lightweight, self-hosted Telegram bot for managing qBittorrent downloads. Send
 
 - 📥 **Add Torrents**: Send magnet links or `.torrent` files
 - 🎬 **yt-dlp Downloads**: Send YouTube/Vimeo/Twitter/etc. URLs for direct video or audio downloads. See the [yt-dlp Setup Guide](README-yt-dlp.md) for important configuration steps.
+- 🔔 **yt-dlp Update Alerts**: A weekly check notifies allowed users when the yt-dlp binary is missing or outdated, including copy/paste update commands.
 - 📁 **Smart Organization**: Interactive disk selection showing **Available Space**
 - 📊 **Status Tracking**: Real-time download monitoring with `/status`
 - 🔔 **Notifications**: Automatic alerts on completion
@@ -194,6 +195,7 @@ The bot supports downloading videos and extracting audio from YouTube, Vimeo, Tw
 ```php
     'ytdlp_enabled' => true,
     'ytdlp_binary' => 'yt-dlp',
+    'ytdlp_version_check_interval' => 604800, // 7 days (0 = disabled; only when ytdlp_enabled is true)
     'ytdlp_format' => 'bestvideo[height<=1080]+bestaudio/best[height<=1080]',
     'ytdlp_extra_args' => [
         // '--cookies', __DIR__ . '/data/cookies.txt',
@@ -245,7 +247,7 @@ YouTube frequently blocks anonymous `yt-dlp` requests with a "Sign in to confirm
 
 1. **Send a magnet link** → Bot prompts for disk/category
 2. **Upload a `.torrent` file** → Same interactive selection
-3. **Send a video URL** (YouTube, Vimeo, etc.) → Prompts for format (Video/Audio), then destination selection, downloads via yt-dlp
+3. **Send a video URL** (YouTube, Vimeo, etc.) → Prompts for format (Video/Audio), then destination selection, downloads via yt-dlp. Links shared with surrounding text (e.g. the title added by the YouTube mobile app) are detected too.
 4. **Check status**: Send `/status` to see active downloads
 5. **Completion**: Bot notifies when downloads finish
 
@@ -273,6 +275,29 @@ chmod 644 data/bot_state.json
 2. **Verify credentials** in `config.php`
 3. **Docker networking**: Use `host.docker.internal` instead of `127.0.0.1` on macOS/Windows
 4. **Firewall**: Ensure port 8080 is accessible
+5. **Authentication disabled (HTTP 204 error)**:
+   If your log shows `qBittorrent login failed. HTTP Code: 204` followed by `qbRequest failed: No login cookie`, this can have two causes on bot v1.2.25 and earlier:
+   - **Authentication is disabled** in qBittorrent (no session cookie is issued at all), or
+   - **Some qBittorrent 5.x releases** return HTTP 204 with a `QBT_SID_<port>=` cookie instead of `SID=`, which older bot versions did not recognise.
+
+   **Recommended fix:** Upgrade the bot to v1.2.31+, which handles qBittorrent 4.x and 5.x authentication (`SID=` / `QBT_SID_<port>=` / HTTP 204 bypass), `torrents/stop` fallback on 5.0+, and login backoff to prevent IP bans.
+
+   **Workaround — auth disabled only (v1.2.25 and earlier):**
+   If authentication is genuinely disabled and you cannot upgrade, enable it in qBittorrent:
+   - Open qBittorrent → **Tools → Options → Web UI**
+   - Uncheck **"Bypass authentication for clients on localhost"** (if checked)
+   - Ensure a username and password are set
+   - Update your `config.php`:
+     ```php
+     'qb_url'  => 'http://192.168.100.4:8080',
+     'qb_user' => 'admin',
+     'qb_pass' => 'your_password',
+     ```
+   - Restart the bot
+
+   > **Note:** If your qBittorrent authentication *is* enabled but uses a `QBT_SID_<port>=` session cookie (some 5.x releases), enabling authentication will not help — upgrade to v1.2.31+ instead.
+
+   > **v1.2.31+:** The bot inspects response headers for any session cookie (`SID=` or `QBT_SID_<port>=`) before checking the status code (HTTP 204 without a cookie activates bypass mode), backs off after failed/banned login attempts (`60s`/`300s`), and falls back from `/api/v2/torrents/pause` to `/api/v2/torrents/stop` on qBittorrent 5.0+.
 
 ### Bot Not Responding
 
@@ -312,6 +337,15 @@ If you deleted `data/bot_state.json` or started the bot with a fresh state, the 
 **Fix**: Send `/status` (or any message) to the bot in Telegram. This registers your chat ID. TorrServer notifications will work on the next polling cycle.
 
 
+## 🧪 Testing
+
+Run the syntax check and offline QA suite:
+
+```bash
+php -l qbot.php
+php tests/run.php
+```
+
 ## 📁 Project Structure
 
 ```
@@ -321,10 +355,13 @@ qbot/
 ├── config.php.example        # Configuration template
 ├── Dockerfile                # Alpine-based container
 ├── docker-compose.yml        # Docker orchestration
+├── tests/                    # Offline QA suite (php tests/run.php)
 ├── data/                     # State and logs (auto-generated)
 │   ├── bot_state.json
 │   └── bot.log
-└── qtg-torrent-bot.service   # Systemd unit file
+├── qtg-torrent-bot.service   # Systemd unit file
+├── README.md                 # Main documentation
+└── README-yt-dlp.md          # yt-dlp setup guide
 ```
 
 ## 📄 License

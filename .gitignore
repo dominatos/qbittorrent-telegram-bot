@@ -15,6 +15,7 @@ history.txt
 update.sh
 
 tofix.md
+tofix-helper.py
 fix.txt
 .mimocode/.cron-lock
 review.md
@@ -22,3 +23,5 @@ review.md
 fixed-issues.md
 .gitignore
 fixprompt.md
+TESTING.md
+AGENTS.md

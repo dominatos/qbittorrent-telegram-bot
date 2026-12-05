@@ -4,7 +4,7 @@
 // https://github.com/dominatos/qbittorrent-telegram-bot
 declare(strict_types=1);
 
-const QBOT_VERSION = '1.2.25';
+const QBOT_VERSION = '1.2.38';
 const MAX_PENDING_LIMIT_ATTEMPTS = 5;
 
 if (php_sapi_name() !== 'cli') {
@@ -73,6 +73,8 @@ final class QBittorrentBot
     private array $ytdlpQueue = []; // ['url'=>string,'dir'=>string,'chat_id'=>int,'queued'=>int]
     /** @var string|null Active qBittorrent session SID cookie */
     private ?string $qbCookie = null;
+    /** @var int Unix timestamp until which qbLogin() skips retry attempts after auth failure or IP ban */
+    private int $qbLoginCooldownUntil = 0;
     /** @var array Map of torrent hash to attempt count and first-seen timestamp for retry logic */
     private array $pendingTorrents = []; // ['hash' => ['attempts' => 0, 'first_seen' => timestamp]]
 
@@ -86,6 +88,8 @@ final class QBittorrentBot
     private array $pendingLimits = [];
     /** @var int Timestamp of the last state file persistence */
     private int $lastSave = 0;
+    /** @var int Timestamp of the last yt-dlp version check */
+    private int $lastYtdlpVersionCheck = 0;
     /** @var int Consecutive failure count for TorrServer requests */
     private int $torrServerFailCount = 0;
     /** @var LoggerInterface Logger instance for recording system events */
@@ -114,6 +118,9 @@ final class QBittorrentBot
             if (!isset($this->config[$key])) {
                 die("Error: Missing required config key: '$key'. Check config.php.\n");
             }
+        }
+        if (!is_array($this->config['allowed_user_ids']) || $this->config['allowed_user_ids'] === []) {
+            die("Error: 'allowed_user_ids' must be a non-empty array of Telegram user IDs. Check config.php.\n");
         }
 
         $this->apiBase = [
@@ -188,7 +195,8 @@ final class QBittorrentBot
      * Loads persisted bot state from the configured state file (or legacy file) and restores in-memory fields.
      *
      * Restores known chats, notified torrent IDs, notified TorrServer hashes, TorrServer message ID mappings,
-     * last status message IDs (supports both single-ID and array formats), and validated yt-dlp process entries.
+     * last status message IDs (supports both single-ID and array formats), pending limit retries, TorrServer
+     * metadata-retry tracking, and validated yt-dlp process entries.
      * 
      * Key restoration logic:
      * - Migrates `notified_torrents` from flat arrays to map format if needed.
@@ -208,6 +216,7 @@ final class QBittorrentBot
             if (file_exists($legacy)) {
                 $stateFile = $legacy;
             } else {
+                $this->mergeAllowedUsersIntoKnownChats();
                 return;
             }
         }
@@ -215,9 +224,10 @@ final class QBittorrentBot
         if ($raw === false) {
             $error = error_get_last();
             $this->logger->error("Failed to read state file: $stateFile. Error: " . ($error['message'] ?? 'Unknown'));
+            $this->mergeAllowedUsersIntoKnownChats();
             return;
         }
-        $state = json_decode($raw, true);
+        $state = $this->decodeJsonArray($raw, "state file ($stateFile)");
         if (is_array($state)) {
             $tmp = $state['known_chats'] ?? [];
             $this->knownChatIds = is_array($tmp) ? $tmp : [];
@@ -247,6 +257,25 @@ final class QBittorrentBot
                 $this->pendingLimits = [];
             }
 
+            // Restore TorrServer metadata-retry tracking (backward-compatible: key may be absent)
+            $this->pendingTorrents = [];
+            foreach ($state['pendingTorrents'] ?? [] as $hash => $info) {
+                if (is_array($info) && isset($info['attempts'], $info['first_seen'])) {
+                    $this->pendingTorrents[(string) $hash] = [
+                        'attempts' => (int) $info['attempts'],
+                        'first_seen' => (int) $info['first_seen'],
+                    ];
+                }
+            }
+
+            // Restore yt-dlp version-check timestamp (backward-compatible: key may be absent)
+            $ytv = $state['ytdlp_version_check'] ?? [];
+            if (is_array($ytv)) {
+                $this->lastYtdlpVersionCheck = isset($ytv['last_check']) && is_numeric($ytv['last_check'])
+                    ? (int) $ytv['last_check']
+                    : 0;
+            }
+
             // Restore yt-dlp processes (backward-compatible: key may be absent)
             $tmp = $state['ytdlp_queue'] ?? [];
             $this->ytdlpQueue = is_array($tmp) ? $tmp : [];
@@ -271,11 +300,23 @@ final class QBittorrentBot
 
         // Feature: Automatically add allowed users to known chats so they receive
         // notifications even if they haven't messaged the bot yet (e.g. fresh state).
-        if (!empty($this->config['allowed_user_ids'])) {
-            foreach ($this->config['allowed_user_ids'] as $uid) {
-                if (!in_array($uid, $this->knownChatIds)) {
-                    $this->knownChatIds[] = $uid;
-                }
+        $this->mergeAllowedUsersIntoKnownChats();
+    }
+
+    /**
+     * Merges configured `allowed_user_ids` into `knownChatIds`.
+     *
+     * Ensures allowed users receive notifications even before they have messaged the bot,
+     * including on a fresh install where no state file exists.
+     */
+    private function mergeAllowedUsersIntoKnownChats(): void
+    {
+        if (empty($this->config['allowed_user_ids'])) {
+            return;
+        }
+        foreach ($this->config['allowed_user_ids'] as $uid) {
+            if (!in_array($uid, $this->knownChatIds)) {
+                $this->knownChatIds[] = $uid;
             }
         }
     }
@@ -284,8 +325,9 @@ final class QBittorrentBot
      * Save selected runtime state to the configured state file for later restoration.
      *
      * Writes a JSON snapshot containing known chat IDs, notified torrent IDs and hashes,
-     * TorrServer notification message IDs, last status message IDs, tracked yt-dlp processes,
-     * and a timestamp to the configured state file (defaults to `data/bot_state.json`).
+     * TorrServer notification message IDs, last status message IDs, pending limit retries,
+     * TorrServer metadata-retry tracking, tracked yt-dlp processes, and a timestamp to the
+     * configured state file (defaults to `data/bot_state.json`).
      * 
      * Implementation details:
      * - Uses an atomic write pattern: writes to a `.tmp` file first, then renames it to the target file.
@@ -306,6 +348,10 @@ final class QBittorrentBot
             }, $this->ytdlpProcesses),
             'ytdlp_queue' => $this->ytdlpQueue,
             'pendingLimits' => $this->pendingLimits,
+            'pendingTorrents' => $this->pendingTorrents,
+            'ytdlp_version_check' => [
+                'last_check' => $this->lastYtdlpVersionCheck
+            ],
             'timestamp' => time()
         ];
         $stateFile = $this->config['state_file'] ?? __DIR__ . '/data/bot_state.json';
@@ -341,6 +387,20 @@ final class QBittorrentBot
      * @return string The input text with MarkdownV1 special characters escaped.
      */
 
+    private function decodeJsonArray(string $raw, string $context): ?array
+    {
+        if (trim($raw) === '') {
+            return null;
+        }
+        try {
+            $decoded = json_decode($raw, true, 512, JSON_THROW_ON_ERROR);
+            return is_array($decoded) ? $decoded : null;
+        } catch (\JsonException $e) {
+            $this->logger->error("Invalid JSON in {$context}: " . $e->getMessage());
+            return null;
+        }
+    }
+
     private function escapeMarkdown(string $text): string
     {
         return str_replace(['_', '*', '[', '`'], ['\_', '\*', '\[', '\`'], $text);
@@ -370,7 +430,7 @@ final class QBittorrentBot
         ]);
         $res = curl_exec($ch);
         curl_close($ch);
-        $data = json_decode((string) $res, true);
+        $data = $this->decodeJsonArray((string) $res, "tgApiRequest($method)");
         if (!$data || !isset($data['ok']) || !$data['ok']) {
             $this->logger->error("tgApiRequest failed for method $method. Response: " . (string) $res);
             return null;
@@ -481,6 +541,9 @@ final class QBittorrentBot
 
     private function qbLogin(): bool
     {
+        if (time() < $this->qbLoginCooldownUntil) {
+            return false;
+        }
         $this->logger->info("Attempting qBittorrent login at " . $this->config['qb_url']);
         $ch = curl_init($this->config['qb_url'] . '/api/v2/auth/login');
         curl_setopt_array($ch, [
@@ -504,27 +567,47 @@ final class QBittorrentBot
         $header = substr((string) $resp, 0, $headerSize);
         curl_close($ch);
 
-        if (preg_match('/set-cookie:\s*(SID=[^;\s]+)/i', $header, $matches)) {
+        // Extract session cookie first — qBittorrent may use SID= or QBT_SID_<port>= depending on version/config
+        if (preg_match('/set-cookie:\s*((QBT_SID[^=]*|SID)=[^;\s]+)/i', $header, $matches)) {
             $this->qbCookie = $matches[1];
+            $this->qbLoginCooldownUntil = 0;
             $this->logger->info("qBittorrent login successful. Cookie set.");
             return true;
         }
 
-        $this->logger->error("qBittorrent login failed. HTTP Code: $code. Response: " . substr((string) $resp, $headerSize));
+        // HTTP 204 with no session cookie means authentication is disabled (bypass mode)
+        if ($code === 204) {
+            $this->qbCookie = 'noauth';
+            $this->qbLoginCooldownUntil = 0;
+            $this->logger->info("qBittorrent returned 204 with no session cookie — authentication bypass mode. Proceeding without cookie.");
+            return true;
+        }
+
+        $body = substr((string) $resp, $headerSize);
+        if (str_contains($body, 'Fails.')) {
+            $this->qbLoginCooldownUntil = time() + 60;
+            $this->logger->error("qBittorrent login failed: Wrong username or password. Backing off for 60s.");
+        } elseif (str_contains($body, 'Banned.') || $code === 403) {
+            $this->qbLoginCooldownUntil = time() + 300;
+            $this->logger->error("qBittorrent login failed: IP banned or forbidden (HTTP $code). Backing off for 300s.");
+        } else {
+            $this->qbLoginCooldownUntil = time() + 60;
+            $this->logger->error("qBittorrent login failed. HTTP Code: $code. Response: " . $body);
+        }
         return false;
     }
 
     /**
      * Send an authenticated request to the qBittorrent WebAPI and return its response.
      *
-     * Ensures a valid qBittorrent session cookie (attempting login if missing), retries once on HTTP 403 by re-establishing the session, and treats only HTTP 200/201 responses as successful.
+     * Ensures a valid qBittorrent session cookie (attempting login if missing), retries once on HTTP 403 by re-establishing the session, and treats HTTP 200, 201, and 204 responses as successful.
      *
      * @param string $endpoint API endpoint path appended to the configured qBittorrent base URL.
      * @param array $params Query parameters for GET or body parameters for POST.
      * @param bool $isPost If true, use POST; otherwise use GET.
      * @param bool $isFile When true and using POST, send $params as multipart/form-data (for file uploads); otherwise encode as application/x-www-form-urlencoded.
      * @param bool $hasRetried Internal flag to prevent repeated re-login attempts when a 403 has already been retried.
-     * @return mixed Decoded JSON as an associative array when JSON decodes to a truthy value, the raw response string when HTTP 200/201 but JSON decode is falsy, or `null` on HTTP errors, cURL failures, or non-200/201 responses.
+     * @return mixed Decoded JSON as an associative array when JSON decodes to a truthy value, the raw response string when HTTP 200/201/204 but JSON decode is falsy, or `null` on HTTP errors, cURL failures, or non-200/201/204 responses.
      */
     private function qbRequest(string $endpoint, array $params = [], bool $isPost = false, bool $isFile = false, bool $hasRetried = false)
     {
@@ -533,14 +616,18 @@ final class QBittorrentBot
             return null;
         }
         $url = $this->config['qb_url'] . $endpoint;
-        $this->logger->info("qbRequest: $endpoint " . ($isPost ? "POST" : "GET") . " params: " . json_encode($params));
+        $this->logger->info("qbRequest: $endpoint " . ($isPost ? "POST" : "GET") . " keys: " . implode(',', array_keys($params)));
 
         $ch = curl_init($url . (!$isPost ? '?' . http_build_query($params) : ''));
-        curl_setopt_array($ch, [
+        $curlOpts = [
             CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_COOKIE => $this->qbCookie,
-            CURLOPT_TIMEOUT => 15
-        ]);
+            CURLOPT_TIMEOUT        => 15,
+        ];
+        // Only send session cookie when a real SID is present (not in no-auth mode)
+        if ($this->qbCookie !== 'noauth') {
+            $curlOpts[CURLOPT_COOKIE] = $this->qbCookie;
+        }
+        curl_setopt_array($ch, $curlOpts);
         if ($isPost) {
             curl_setopt($ch, CURLOPT_POST, true);
             if ($isFile) {
@@ -570,7 +657,8 @@ final class QBittorrentBot
         }
 
         $this->logger->info("qbRequest $endpoint returned code $code");
-        if (in_array($code, [200, 201])) {
+        // qBittorrent 4.x: POST actions return 200; qBittorrent 5.2+: POST actions with no body return 204.
+        if (in_array($code, [200, 201, 204])) {
             $decoded = json_decode((string) $res, true);
             return json_last_error() === JSON_ERROR_NONE ? $decoded : $res;
         }
@@ -622,10 +710,13 @@ final class QBittorrentBot
             return;
         }
 
-        if (($this->config['ytdlp_enabled'] ?? false) && $this->isYtdlpUrl($text)) {
-            $this->pendingDownloads[$chatId] = ['type' => 'ytdlp', 'url' => $text, 'disk_idx' => $this->config['default_disk_idx'], 'user_id' => $m['from']['id'], 'expires' => time() + 600];
-            $this->tgSendMessage($chatId, "🎬 URL detected. Choose format:", 'Markdown', $this->tgYtdlpFormatKeyboard());
-            return;
+        if ($this->config['ytdlp_enabled'] ?? false) {
+            $ytdlpUrl = $this->extractMessageUrl($m);
+            if ($ytdlpUrl !== null) {
+                $this->pendingDownloads[$chatId] = ['type' => 'ytdlp', 'url' => $ytdlpUrl, 'disk_idx' => $this->config['default_disk_idx'], 'user_id' => $m['from']['id'], 'expires' => time() + 600];
+                $this->tgSendMessage($chatId, "🎬 URL detected. Choose format:", 'Markdown', $this->tgYtdlpFormatKeyboard());
+                return;
+            }
         }
 
         $this->processMedia($m, $chatId);
@@ -936,8 +1027,11 @@ final class QBittorrentBot
             return;
         unset($this->pendingDownloads[$chatId]);
 
-        if (!is_dir($dir))
-            @mkdir($dir, 0775, true);
+        if (!is_dir($dir) && !mkdir($dir, 0775, true) && !is_dir($dir)) {
+            $this->logger->error("Failed to create destination directory: $dir");
+            $this->tgSendMessage($chatId, "❌ Failed to create destination directory. Check permissions.");
+            return;
+        }
 
         $msgText = "";
         $success = false;
@@ -998,7 +1092,27 @@ final class QBittorrentBot
 
             $this->tgSendMessage($chatId, "📥 Downloading file...", 'Markdown');
 
-            $local = __DIR__ . '/' . preg_replace('/[^a-zA-Z0-9\._\-]/', '_', $p['name']);
+            $tempDir = $this->config['temp_dir'] ?? sys_get_temp_dir();
+            if (!is_dir($tempDir)) {
+                @mkdir($tempDir, 0775, true);
+            }
+            $tempDirReal = realpath($tempDir);
+            $destName = preg_replace('/[^a-zA-Z0-9\._\- ]/', '_', basename((string) ($p['name'] ?? 'file')));
+            if ($destName === '' || $destName === '.' || $destName === '..') {
+                $destName = 'file_' . time();
+            }
+            $stagingName = 'qbot_' . bin2hex(random_bytes(8));
+            if ($tempDirReal === false) {
+                $this->logger->error("Temp directory is not accessible: $tempDir");
+                $this->tgSendMessage($chatId, "❌ Failed to prepare temp directory.");
+                return;
+            }
+            $local = $tempDirReal . DIRECTORY_SEPARATOR . $stagingName;
+            if (!str_starts_with($local, $tempDirReal . DIRECTORY_SEPARATOR)) {
+                $this->logger->error("Invalid local file path rejected: $local");
+                $this->tgSendMessage($chatId, "❌ Invalid file name.");
+                return;
+            }
             $fp = fopen($local, 'w+');
             if ($fp === false) {
                 $this->logger->error("Failed to open file for writing: $local");
@@ -1036,11 +1150,12 @@ final class QBittorrentBot
                 }
                 @unlink($local);
             } else {
-                $dest = $dir . '/' . basename($local);
+                $dest = $dir . '/' . $destName;
                 if (@rename($local, $dest) || (@copy($local, $dest) && @unlink($local))) {
                     $msgText = "✅ Media saved to `{$dir}`";
                     $success = true;
                 } else {
+                    @unlink($local);
                     $msgText = "❌ Failed to move media file.";
                 }
             }
@@ -1085,6 +1200,66 @@ final class QBittorrentBot
             }
         }
         return false;
+    }
+
+    /**
+     * Extracts the first allowlisted yt-dlp URL found anywhere in the given text.
+     *
+     * Unlike `isYtdlpUrl()`, this method does not require the whole string to be a URL, so it
+     * handles links shared with a title or other surrounding text (e.g. mobile share actions).
+     * Trailing punctuation is stripped before validation.
+     *
+     * @param string $text Arbitrary message text or caption.
+     * @return string|null The clean allowlisted URL, or `null` when none is found.
+     */
+    private function extractYtdlpUrl(string $text): ?string
+    {
+        if (!preg_match_all('#https?://[^\s<>"\']+#i', $text, $matches)) {
+            return null;
+        }
+        foreach ($matches[0] as $candidate) {
+            $candidate = rtrim($candidate, ".,;:!?)]}'\"");
+            if ($this->isYtdlpUrl($candidate)) {
+                return $candidate;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Extracts an allowlisted yt-dlp URL from a Telegram message payload.
+     *
+     * Checks the message text, its caption, and hidden `text_link` entities. This supports
+     * messages where the URL is embedded in surrounding text, attached to a title, or placed
+     * in the caption of a media message.
+     *
+     * @param array $m The Telegram message payload.
+     * @return string|null The clean allowlisted URL, or `null` when none is found.
+     */
+    private function extractMessageUrl(array $m): ?string
+    {
+        foreach (['text', 'caption'] as $field) {
+            if (isset($m[$field]) && is_string($m[$field])) {
+                $url = $this->extractYtdlpUrl($m[$field]);
+                if ($url !== null) {
+                    return $url;
+                }
+            }
+        }
+        foreach (['entities', 'caption_entities'] as $field) {
+            if (!isset($m[$field]) || !is_array($m[$field])) {
+                continue;
+            }
+            foreach ($m[$field] as $entity) {
+                if (is_array($entity) && ($entity['type'] ?? '') === 'text_link' && isset($entity['url']) && is_string($entity['url'])) {
+                    $url = $this->extractYtdlpUrl($entity['url']);
+                    if ($url !== null) {
+                        return $url;
+                    }
+                }
+            }
+        }
+        return null;
     }
 
     /**
@@ -1174,7 +1349,7 @@ final class QBittorrentBot
         }
 
         $nodeCheck = shell_exec('PATH=' . escapeshellarg($env['PATH']) . ' node -v 2>&1');
-        $this->logger->info("Node check output: " . trim($nodeCheck));
+        $this->logger->info("Node check output: " . trim((string) $nodeCheck));
         $this->logger->info("PATH is: " . $env['PATH']);
 
         $proc = proc_open($cmd, $descriptors, $pipes, null, $env, ['bypass_shell' => true]);
@@ -1292,9 +1467,10 @@ final class QBittorrentBot
                         }
                     }
                 }
+                $safeError = $this->escapeMarkdown($errorDetail);
                 $this->tgSendMessage(
                     $proc['chat_id'],
-                    "❌ yt-dlp download failed.\nURL: `{$proc['url']}`$errorDetail",
+                    "❌ yt-dlp download failed.\nURL: `{$proc['url']}`$safeError",
                     'Markdown'
                 );
                 $this->logger->error("yt-dlp PID {$proc['pid']} failed. Log: {$proc['log_file']}");
@@ -1340,6 +1516,181 @@ final class QBittorrentBot
             if ($queueShifted) {
                 $this->saveState();
             }
+        }
+    }
+
+    /**
+     * Reads the installed yt-dlp version from the configured binary.
+     *
+     * @param string $binary Configured yt-dlp binary path or command name.
+     * @return string|null Installed version (e.g. "2026.08.19"), or null if it cannot be determined.
+     */
+    private function getYtdlpInstalledVersion(string $binary): ?string
+    {
+        $path = getenv('PATH') ?: '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
+        $cmd = 'PATH=' . escapeshellarg($path) . ' ' . escapeshellarg($binary) . ' --version 2>&1';
+        $proc = @proc_open($cmd, [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+        if (!is_resource($proc)) {
+            return null;
+        }
+        fclose($pipes[0]);
+        stream_set_blocking($pipes[1], false);
+        stream_set_blocking($pipes[2], false);
+
+        $output = '';
+        $deadline = microtime(true) + 5.0;
+        while (true) {
+            $chunk = stream_get_contents($pipes[1]);
+            if (is_string($chunk) && $chunk !== '') {
+                $output .= $chunk;
+            }
+            $status = proc_get_status($proc);
+            if (!$status['running']) {
+                break;
+            }
+            if (microtime(true) >= $deadline) {
+                @proc_terminate($proc, 9);
+                fclose($pipes[1]);
+                fclose($pipes[2]);
+                proc_close($proc);
+                return null;
+            }
+            usleep(20000);
+        }
+        $tail = stream_get_contents($pipes[1]);
+        if (is_string($tail) && $tail !== '') {
+            $output .= $tail;
+        }
+        fclose($pipes[1]);
+        fclose($pipes[2]);
+        proc_close($proc);
+
+        if (preg_match('/\b(\d{4}\.\d{2}\.\d{2}(?:\.\d+)?)\b/', $output, $m)) {
+            return $m[1];
+        }
+        return null;
+    }
+
+    /**
+     * Fetches the latest stable yt-dlp release version from the GitHub API.
+     *
+     * @return string|null Latest stable version (e.g. "2026.11.23"), or null on network/API failure.
+     */
+    private function getYtdlpLatestVersion(): ?string
+    {
+        $ch = curl_init('https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest');
+        if ($ch === false) {
+            return null;
+        }
+        curl_setopt_array($ch, [
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_FOLLOWLOCATION => true,
+            CURLOPT_CONNECTTIMEOUT => 5,
+            CURLOPT_TIMEOUT => 10,
+            CURLOPT_USERAGENT => 'qbot/' . QBOT_VERSION,
+            CURLOPT_HTTPHEADER => ['Accept: application/vnd.github+json']
+        ]);
+        $res = curl_exec($ch);
+        $httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        curl_close($ch);
+        if (!is_string($res) || $httpCode < 200 || $httpCode >= 300) {
+            return null;
+        }
+        try {
+            $data = json_decode($res, true, 512, JSON_THROW_ON_ERROR);
+        } catch (\JsonException $e) {
+            $this->logger->warning('yt-dlp version check: invalid JSON from GitHub API: ' . $e->getMessage());
+            return null;
+        }
+        $tag = is_array($data) ? ($data['tag_name'] ?? null) : null;
+        if (is_string($tag) && preg_match('/\b(\d{4}\.\d{2}\.\d{2}(?:\.\d+)?)\b/', $tag, $m)) {
+            return $m[1];
+        }
+        return null;
+    }
+
+    /**
+     * Checks the installed yt-dlp version and notifies allowed users when it is missing or outdated.
+     *
+     * The check is skipped entirely when yt-dlp is disabled. If the GitHub API is unavailable,
+     * a 90-day age fallback is used. The bot only sends update commands for manual copy/paste;
+     * it never executes them.
+     */
+    private function checkYtdlpVersion(): void
+    {
+        if (!($this->config['ytdlp_enabled'] ?? false)) {
+            return;
+        }
+
+        $binary = $this->config['ytdlp_binary'] ?? 'yt-dlp';
+        $installed = $this->getYtdlpInstalledVersion($binary);
+        $latest = $this->getYtdlpLatestVersion();
+        $targetPath = strpos($binary, DIRECTORY_SEPARATOR) !== false ? $binary : '/usr/local/bin/yt-dlp';
+
+        if ($latest === null) {
+            $this->logger->warning("yt-dlp version check: could not fetch latest release from GitHub.");
+            if ($installed === null) {
+                $this->notifyYtdlpUpdate($targetPath, null, null, true);
+                return;
+            }
+            $installedDate = str_replace('.', '-', substr($installed, 0, 10));
+            $installedTs = strtotime($installedDate . ' UTC');
+            if ($installedTs !== false && (time() - $installedTs) > (90 * 86400)) {
+                $this->notifyYtdlpUpdate($targetPath, $installed, null, false);
+            }
+            return;
+        }
+
+        if ($installed === null) {
+            $this->logger->warning("yt-dlp version check: binary '$binary' is missing or not executable.");
+            $this->notifyYtdlpUpdate($targetPath, null, $latest, true);
+            return;
+        }
+
+        if (version_compare($installed, $latest, '<')) {
+            $this->logger->warning("yt-dlp version check: installed $installed is older than latest $latest.");
+            $this->notifyYtdlpUpdate($targetPath, $installed, $latest, false);
+        } else {
+            $this->logger->info("yt-dlp version check: installed $installed is up to date (latest $latest).");
+        }
+    }
+
+    /**
+     * Sends yt-dlp update instructions to every allowed user.
+     *
+     * @param string $targetPath Binary path used in the copy/paste commands.
+     * @param string|null $installed Installed version, or null when the binary is missing.
+     * @param string|null $latest Latest version, or null when it could not be fetched.
+     * @param bool $missing True when the binary is missing or not executable.
+     */
+    private function notifyYtdlpUpdate(string $targetPath, ?string $installed, ?string $latest, bool $missing): void
+    {
+        if ($missing) {
+            $head = "⚠️ yt-dlp is missing or not executable.";
+            $versions = "Expected binary: {$targetPath}";
+        } else {
+            $head = "⚠️ yt-dlp is outdated.";
+            $versions = "Installed: " . ($installed ?? 'unknown');
+            if ($latest !== null) {
+                $versions .= "\nLatest:    {$latest}";
+            } else {
+                $versions .= "\nInstalled version is older than 90 days.";
+            }
+        }
+
+        $escapedTarget = escapeshellarg($targetPath);
+        $message = $head . "\n\n" . $versions . "\n\n"
+            . "Update (copy/paste):\n"
+            . "sudo wget -q https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -O {$escapedTarget}\n"
+            . "sudo chmod a+rx {$escapedTarget}\n"
+            . "{$escapedTarget} --version\n\n"
+            . "Then retry the download from Telegram.";
+
+        $allowedUserIds = is_array($this->config['allowed_user_ids'] ?? null)
+            ? $this->config['allowed_user_ids']
+            : [];
+        foreach ($allowedUserIds as $adminId) {
+            $this->tgSendMessage((int) $adminId, $message);
         }
     }
 
@@ -1417,9 +1768,10 @@ final class QBittorrentBot
                         }
                     }
                 }
+                $safeError = $this->escapeMarkdown($errorDetail);
                 $this->tgSendMessage(
                     (int) $proc['chat_id'],
-                    "❌ yt-dlp download failed (detected after restart).\nURL: `{$proc['url']}`$errorDetail",
+                    "❌ yt-dlp download failed (detected after restart).\nURL: `{$proc['url']}`$safeError",
                     'Markdown'
                 );
                 $this->logger->error("yt-dlp PID $pid failed (post-restart). Log: {$proc['log_file']}");
@@ -1586,7 +1938,8 @@ final class QBittorrentBot
      * - `remove` / `delete`: remove torrent without deleting files,
      * - any other value: pause the torrent.
      *
-     * After performing the action, a "Finished" message containing the torrent name is sent to every known chat, the torrent hash is added to the bot's notified list, and state is persisted.
+     * After performing the action, a "Finished" message containing the torrent name is sent to every known chat.
+     * The torrent hash is added to the bot's notified list and state is persisted only when at least one delivery succeeds.
      */
     private function checkTorrentCompletions(): void
     {
@@ -1602,6 +1955,10 @@ final class QBittorrentBot
         $torrents = $this->qbRequest('/api/v2/torrents/info', ['filter' => 'completed']);
         if (!is_array($torrents))
             return;
+        if (empty($this->knownChatIds)) {
+            $this->logger->warning("checkTorrentCompletions: no known chats configured; skipping completion notifications and actions.");
+            return;
+        }
         foreach ($torrents as $t) {
             if (isset($this->notifiedTorrentIds[$t['hash']]))
                 continue;
@@ -1615,17 +1972,27 @@ final class QBittorrentBot
                 $this->qbRequest('/api/v2/torrents/delete', ['hashes' => $t['hash'], 'deleteFiles' => 'false'], true);
                 $actionMsg = " (Removed from list)";
             } else {
-                $this->qbRequest('/api/v2/torrents/pause', ['hashes' => $t['hash']], true);
+                // qBittorrent 4.x uses /api/v2/torrents/pause; 5.0+ replaced it with /api/v2/torrents/stop
+                if ($this->qbRequest('/api/v2/torrents/pause', ['hashes' => $t['hash']], true) === null) {
+                    $this->qbRequest('/api/v2/torrents/stop', ['hashes' => $t['hash']], true);
+                }
                 $actionMsg = " (Paused)";
             }
 
+            $delivered = false;
             foreach ($this->knownChatIds as $cid) {
                 $safeName = $this->escapeMarkdown($t['name']);
                 $safeActionMsg = $this->escapeMarkdown($actionMsg);
-                $this->tgSendMessage($cid, "✅ *Finished:* `{$safeName}`{$safeActionMsg}", 'Markdown');
+                if ($this->tgSendMessage($cid, "✅ *Finished:* `{$safeName}`{$safeActionMsg}", 'Markdown') !== null) {
+                    $delivered = true;
+                }
             }
-            $this->notifiedTorrentIds[$t['hash']] = time();
-            $this->saveState();
+            if ($delivered) {
+                $this->notifiedTorrentIds[$t['hash']] = time();
+                $this->saveState();
+            } else {
+                $this->logger->error("Failed to notify any chat for completed torrent {$t['hash']}; will retry next poll.");
+            }
         }
     }
 
@@ -1671,7 +2038,7 @@ final class QBittorrentBot
         } else {
             $this->logger->info("TorrServer responded with code $code");
         }
-        return json_decode((string) $res, true);
+        return $this->decodeJsonArray((string) $res, "torrServerRequest($endpoint)");
     }
 
     /**
@@ -1720,14 +2087,21 @@ final class QBittorrentBot
         ));
         $beforeMsgIds = count($this->torrServerMsgIds);
         $this->torrServerMsgIds = array_intersect_key($this->torrServerMsgIds, $liveHashSet);
+        $beforePending = count($this->pendingTorrents);
+        $this->pendingTorrents = array_intersect_key($this->pendingTorrents, $liveHashSet);
 
-        if (count($this->notifiedTorrHashes) !== $beforeNotified || count($this->torrServerMsgIds) !== $beforeMsgIds) {
-            $this->logger->info("Pruned TorrServer state: notifiedTorrHashes {$beforeNotified} -> " . count($this->notifiedTorrHashes) . ", torrServerMsgIds {$beforeMsgIds} -> " . count($this->torrServerMsgIds));
+        if (
+            count($this->notifiedTorrHashes) !== $beforeNotified ||
+            count($this->torrServerMsgIds) !== $beforeMsgIds ||
+            count($this->pendingTorrents) !== $beforePending
+        ) {
+            $this->logger->info("Pruned TorrServer state: notifiedTorrHashes {$beforeNotified} -> " . count($this->notifiedTorrHashes) . ", torrServerMsgIds {$beforeMsgIds} -> " . count($this->torrServerMsgIds) . ", pendingTorrents {$beforePending} -> " . count($this->pendingTorrents));
             $this->saveState();
         }
 
         $this->logger->info("Found " . count($torrents) . " torrents in TorrServer.");
 
+        $pendingChanged = false;
         foreach ($torrents as $t) {
             $hash = $t['hash'];
             if (in_array($hash, $this->notifiedTorrHashes))
@@ -1736,6 +2110,7 @@ final class QBittorrentBot
             $name = $t['title'] ?? '';
             // If TorrServer hasn't finished loading the torrent, title might be empty or "Unknown"
             if (empty($name) || $name === 'Unknown') {
+                $pendingChanged = true;
                 if (!isset($this->pendingTorrents[$hash])) {
                     $this->pendingTorrents[$hash] = ['attempts' => 1, 'first_seen' => time()];
                 } else {
@@ -1746,7 +2121,6 @@ final class QBittorrentBot
                         (time() - $this->pendingTorrents[$hash]['first_seen']) > 600
                     ) {
                         $this->notifiedTorrHashes[] = $hash;
-                        $this->saveState();
                         unset($this->pendingTorrents[$hash]);
                     }
                 }
@@ -1830,6 +2204,10 @@ final class QBittorrentBot
                 $this->logger->error("All notifications failed for hash $hash, but saved state to prevent infinite loops.");
             }
         }
+
+        if ($pendingChanged) {
+            $this->saveState();
+        }
     }
 
     /**
@@ -1877,6 +2255,11 @@ final class QBittorrentBot
             if (time() < $nextAttempt) {
                 continue;
             }
+            if ($this->qbCookie === null && time() < $this->qbLoginCooldownUntil) {
+                $this->pendingLimits[$hash]['next_attempt'] = $this->qbLoginCooldownUntil;
+                $changed = true;
+                continue;
+            }
             $this->pendingLimits[$hash]['attempts']++;
             $this->pendingLimits[$hash]['next_attempt'] = time() + 5;
             $changed = true;
@@ -1911,20 +2294,41 @@ final class QBittorrentBot
      * - deletes scheduled Telegram messages,
      * - expires pending download requests and notifies the requesting chat.
      */
-    public function run(): void
+    /**
+     * Removes inaccessible disks at boot, re-indexes the disk list, and keeps default_disk_idx valid.
+     */
+    private function filterAccessibleDisks(): void
     {
-        $this->logger->info("Bot v" . QBOT_VERSION . " started.");
-        
+        $allowedUserIds = is_array($this->config['allowed_user_ids'] ?? null)
+            ? $this->config['allowed_user_ids']
+            : [];
+        $accessible = [];
+        $defaultIdx = (int) ($this->config['default_disk_idx'] ?? 0);
+        $newDefaultIdx = 0;
+
         foreach ($this->config['disks'] as $idx => $disk) {
             if (!is_dir($disk) || !is_readable($disk) || !is_writable($disk)) {
                 $warning = "⚠️ Warning: Disk $disk is not accessible on boot. It has been excluded from choices.";
                 $this->logger->error($warning);
-                foreach ($this->config['allowed_user_ids'] as $adminId) {
+                foreach ($allowedUserIds as $adminId) {
                     $this->tgSendMessage((int) $adminId, $warning);
                 }
-                unset($this->config['disks'][$idx]);
+                continue;
             }
+            if ((int) $idx === $defaultIdx) {
+                $newDefaultIdx = count($accessible);
+            }
+            $accessible[] = $disk;
         }
+
+        $this->config['disks'] = $accessible;
+        $this->config['default_disk_idx'] = $newDefaultIdx;
+    }
+
+    public function run(): void
+    {
+        $this->logger->info("Bot v" . QBOT_VERSION . " started.");
+        $this->filterAccessibleDisks();
 
         while (true) {
             try {
@@ -1946,6 +2350,15 @@ final class QBittorrentBot
                 }
                 $this->checkPendingLimits();
                 $this->checkYtdlpProcesses();
+                $ytdlpCheckInterval = (int) ($this->config['ytdlp_version_check_interval'] ?? 604800);
+                if (($this->config['ytdlp_enabled'] ?? false)
+                    && $ytdlpCheckInterval > 0
+                    && $now - $this->lastYtdlpVersionCheck >= $ytdlpCheckInterval
+                ) {
+                    $this->checkYtdlpVersion();
+                    $this->lastYtdlpVersionCheck = $now;
+                    $this->lastSave = 0;
+                }
                 if ($now - $this->lastSave >= $this->config['state_save_interval']) {
                     $this->saveState();
                     $this->lastSave = $now;
@@ -1972,17 +2385,19 @@ final class QBittorrentBot
     }
 }
 
-$opts = getopt('v', ['version']);
-if (isset($opts['v']) || isset($opts['version'])) {
-    echo "QBittorrent Telegram Bot v" . QBOT_VERSION . "\n";
-    exit(0);
-}
+if (!defined('QBOT_LIBRARY_ONLY')) {
+    $opts = getopt('v', ['version']);
+    if (isset($opts['v']) || isset($opts['version'])) {
+        echo "QBittorrent Telegram Bot v" . QBOT_VERSION . "\n";
+        exit(0);
+    }
 
-try {
-    (new QBittorrentBot())->run();
-} catch (Throwable $e) {
-    error_log($e->getMessage());
-    exit(1);
+    try {
+        (new QBittorrentBot())->run();
+    } catch (Throwable $e) {
+        error_log($e->getMessage());
+        exit(1);
+    }
 }
 
 
