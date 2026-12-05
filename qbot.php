@@ -4,7 +4,7 @@
 // https://github.com/dominatos/qbittorrent-telegram-bot
 declare(strict_types=1);
 
-const QBOT_VERSION = '1.2.36';
+const QBOT_VERSION = '1.2.37';
 const MAX_PENDING_LIMIT_ATTEMPTS = 5;
 
 if (php_sapi_name() !== 'cli') {
@@ -322,14 +322,6 @@ final class QBittorrentBot
      */
     private function saveState(): void
     {
-        // Cap notification history to prevent unbounded state growth over long uptime
-        if (count($this->notifiedTorrentIds) > 500) {
-            $this->notifiedTorrentIds = array_slice($this->notifiedTorrentIds, -500, null, true);
-        }
-        if (count($this->notifiedTorrHashes) > 500) {
-            $this->notifiedTorrHashes = array_slice($this->notifiedTorrHashes, -500);
-        }
-
         $state = [
             'known_chats' => array_values(array_unique($this->knownChatIds)),
             'notified_torrents' => $this->notifiedTorrentIds,

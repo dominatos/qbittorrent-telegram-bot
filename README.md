@@ -346,8 +346,6 @@ php -l qbot.php
 php tests/run.php
 ```
 
-See [TESTING.md](TESTING.md) for manual qBittorrent 4.x / 5.2+ integration scenarios.
-
 ## 📁 Project Structure
 
 ```
@@ -363,8 +361,7 @@ qbot/
 │   └── bot.log
 ├── qtg-torrent-bot.service   # Systemd unit file
 ├── README.md                 # Main documentation
-├── README-yt-dlp.md          # yt-dlp setup guide
-└── TESTING.md                # Testing guide
+└── README-yt-dlp.md          # yt-dlp setup guide
 ```
 
 ## 📄 License

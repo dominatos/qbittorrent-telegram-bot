@@ -62,7 +62,7 @@ TestHarness::test('loadState handles missing and corrupt state files gracefully'
     TestHarness::assertTrue($logger->hasMessage('error', 'Invalid JSON in state file'));
 });
 
-TestHarness::test('saveState caps notifiedTorrentIds and notifiedTorrHashes at 500 entries', function (): void {
+TestHarness::test('saveState preserves full notification history (no 500 cap)', function (): void {
     ['bot' => $bot] = TestHarness::createBot();
     $torrents = [];
     $hashes = [];
@@ -73,8 +73,8 @@ TestHarness::test('saveState caps notifiedTorrentIds and notifiedTorrHashes at 5
     TestHarness::setProp($bot, 'notifiedTorrentIds', $torrents);
     TestHarness::setProp($bot, 'notifiedTorrHashes', $hashes);
     TestHarness::call($bot, 'saveState');
-    TestHarness::assertSame(500, count(TestHarness::getProp($bot, 'notifiedTorrentIds')));
-    TestHarness::assertSame(500, count(TestHarness::getProp($bot, 'notifiedTorrHashes')));
+    TestHarness::assertSame(550, count(TestHarness::getProp($bot, 'notifiedTorrentIds')));
+    TestHarness::assertSame(550, count(TestHarness::getProp($bot, 'notifiedTorrHashes')));
 });
 
 TestHarness::test('filterAccessibleDisks re-indexes disks and keeps default_disk_idx valid', function () use ($mock): void {
