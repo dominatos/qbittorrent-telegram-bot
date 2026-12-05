@@ -34,6 +34,7 @@ TestHarness::test('saveState and loadState round-trip persisted state', function
     TestHarness::setProp($bot, 'notifiedTorrentIds', ['abc' => 1700000000]);
     TestHarness::setProp($bot, 'notifiedTorrHashes', ['ts1']);
     TestHarness::setProp($bot, 'pendingLimits', ['abc' => ['limit' => 1024, 'attempts' => 1, 'next_attempt' => 0]]);
+    TestHarness::setProp($bot, 'pendingTorrents', ['ts_pending' => ['attempts' => 3, 'first_seen' => 1700000001]]);
     TestHarness::setProp($bot, 'lastYtdlpVersionCheck', 1700001234);
     TestHarness::setProp($bot, 'ytdlpQueue', [['url' => 'https://youtu.be/xyz', 'dir' => '/tmp', 'chat_id' => 1001, 'queued' => 1700000000]]);
 
@@ -45,6 +46,7 @@ TestHarness::test('saveState and loadState round-trip persisted state', function
     TestHarness::assertSame([1001, 1002], TestHarness::getProp($bot2, 'knownChatIds'));
     TestHarness::assertSame(['abc' => 1700000000], TestHarness::getProp($bot2, 'notifiedTorrentIds'));
     TestHarness::assertSame(['ts1'], TestHarness::getProp($bot2, 'notifiedTorrHashes'));
+    TestHarness::assertSame(['ts_pending' => ['attempts' => 3, 'first_seen' => 1700000001]], TestHarness::getProp($bot2, 'pendingTorrents'));
     TestHarness::assertSame(1700001234, TestHarness::getProp($bot2, 'lastYtdlpVersionCheck'));
     TestHarness::assertSame(1, count(TestHarness::getProp($bot2, 'ytdlpQueue')));
 });

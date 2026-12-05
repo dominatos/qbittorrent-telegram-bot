@@ -4,7 +4,7 @@
 // https://github.com/dominatos/qbittorrent-telegram-bot
 declare(strict_types=1);
 
-const QBOT_VERSION = '1.2.33';
+const QBOT_VERSION = '1.2.34';
 const MAX_PENDING_LIMIT_ATTEMPTS = 5;
 
 if (php_sapi_name() !== 'cli') {
@@ -192,7 +192,8 @@ final class QBittorrentBot
      * Loads persisted bot state from the configured state file (or legacy file) and restores in-memory fields.
      *
      * Restores known chats, notified torrent IDs, notified TorrServer hashes, TorrServer message ID mappings,
-     * last status message IDs (supports both single-ID and array formats), and validated yt-dlp process entries.
+     * last status message IDs (supports both single-ID and array formats), pending limit retries, TorrServer
+     * metadata-retry tracking, and validated yt-dlp process entries.
      * 
      * Key restoration logic:
      * - Migrates `notified_torrents` from flat arrays to map format if needed.
@@ -251,6 +252,17 @@ final class QBittorrentBot
                 $this->pendingLimits = [];
             }
 
+            // Restore TorrServer metadata-retry tracking (backward-compatible: key may be absent)
+            $this->pendingTorrents = [];
+            foreach ($state['pendingTorrents'] ?? [] as $hash => $info) {
+                if (is_array($info) && isset($info['attempts'], $info['first_seen'])) {
+                    $this->pendingTorrents[(string) $hash] = [
+                        'attempts' => (int) $info['attempts'],
+                        'first_seen' => (int) $info['first_seen'],
+                    ];
+                }
+            }
+
             // Restore yt-dlp version-check timestamp (backward-compatible: key may be absent)
             $ytv = $state['ytdlp_version_check'] ?? [];
             if (is_array($ytv)) {
@@ -296,8 +308,9 @@ final class QBittorrentBot
      * Save selected runtime state to the configured state file for later restoration.
      *
      * Writes a JSON snapshot containing known chat IDs, notified torrent IDs and hashes,
-     * TorrServer notification message IDs, last status message IDs, tracked yt-dlp processes,
-     * and a timestamp to the configured state file (defaults to `data/bot_state.json`).
+     * TorrServer notification message IDs, last status message IDs, pending limit retries,
+     * TorrServer metadata-retry tracking, tracked yt-dlp processes, and a timestamp to the
+     * configured state file (defaults to `data/bot_state.json`).
      * 
      * Implementation details:
      * - Uses an atomic write pattern: writes to a `.tmp` file first, then renames it to the target file.
@@ -326,6 +339,7 @@ final class QBittorrentBot
             }, $this->ytdlpProcesses),
             'ytdlp_queue' => $this->ytdlpQueue,
             'pendingLimits' => $this->pendingLimits,
+            'pendingTorrents' => $this->pendingTorrents,
             'ytdlp_version_check' => [
                 'last_check' => $this->lastYtdlpVersionCheck
             ],
@@ -2057,6 +2071,7 @@ final class QBittorrentBot
 
         $this->logger->info("Found " . count($torrents) . " torrents in TorrServer.");
 
+        $pendingChanged = false;
         foreach ($torrents as $t) {
             $hash = $t['hash'];
             if (in_array($hash, $this->notifiedTorrHashes))
@@ -2065,6 +2080,7 @@ final class QBittorrentBot
             $name = $t['title'] ?? '';
             // If TorrServer hasn't finished loading the torrent, title might be empty or "Unknown"
             if (empty($name) || $name === 'Unknown') {
+                $pendingChanged = true;
                 if (!isset($this->pendingTorrents[$hash])) {
                     $this->pendingTorrents[$hash] = ['attempts' => 1, 'first_seen' => time()];
                 } else {
@@ -2075,7 +2091,6 @@ final class QBittorrentBot
                         (time() - $this->pendingTorrents[$hash]['first_seen']) > 600
                     ) {
                         $this->notifiedTorrHashes[] = $hash;
-                        $this->saveState();
                         unset($this->pendingTorrents[$hash]);
                     }
                 }
@@ -2158,6 +2173,10 @@ final class QBittorrentBot
             } else {
                 $this->logger->error("All notifications failed for hash $hash, but saved state to prevent infinite loops.");
             }
+        }
+
+        if ($pendingChanged) {
+            $this->saveState();
         }
     }
 
