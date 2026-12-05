@@ -4,7 +4,7 @@
 // https://github.com/dominatos/qbittorrent-telegram-bot
 declare(strict_types=1);
 
-const QBOT_VERSION = '1.2.37';
+const QBOT_VERSION = '1.2.38';
 const MAX_PENDING_LIMIT_ATTEMPTS = 5;
 
 if (php_sapi_name() !== 'cli') {
@@ -216,6 +216,7 @@ final class QBittorrentBot
             if (file_exists($legacy)) {
                 $stateFile = $legacy;
             } else {
+                $this->mergeAllowedUsersIntoKnownChats();
                 return;
             }
         }
@@ -223,6 +224,7 @@ final class QBittorrentBot
         if ($raw === false) {
             $error = error_get_last();
             $this->logger->error("Failed to read state file: $stateFile. Error: " . ($error['message'] ?? 'Unknown'));
+            $this->mergeAllowedUsersIntoKnownChats();
             return;
         }
         $state = $this->decodeJsonArray($raw, "state file ($stateFile)");
@@ -298,11 +300,23 @@ final class QBittorrentBot
 
         // Feature: Automatically add allowed users to known chats so they receive
         // notifications even if they haven't messaged the bot yet (e.g. fresh state).
-        if (!empty($this->config['allowed_user_ids'])) {
-            foreach ($this->config['allowed_user_ids'] as $uid) {
-                if (!in_array($uid, $this->knownChatIds)) {
-                    $this->knownChatIds[] = $uid;
-                }
+        $this->mergeAllowedUsersIntoKnownChats();
+    }
+
+    /**
+     * Merges configured `allowed_user_ids` into `knownChatIds`.
+     *
+     * Ensures allowed users receive notifications even before they have messaged the bot,
+     * including on a fresh install where no state file exists.
+     */
+    private function mergeAllowedUsersIntoKnownChats(): void
+    {
+        if (empty($this->config['allowed_user_ids'])) {
+            return;
+        }
+        foreach ($this->config['allowed_user_ids'] as $uid) {
+            if (!in_array($uid, $this->knownChatIds)) {
+                $this->knownChatIds[] = $uid;
             }
         }
     }
@@ -1087,7 +1101,7 @@ final class QBittorrentBot
             if ($destName === '' || $destName === '.' || $destName === '..') {
                 $destName = 'file_' . time();
             }
-            $stagingName = 'qbot_' . bin2hex(random_bytes(4)) . '_' . str_replace(' ', '_', $destName);
+            $stagingName = 'qbot_' . bin2hex(random_bytes(8));
             if ($tempDirReal === false) {
                 $this->logger->error("Temp directory is not accessible: $tempDir");
                 $this->tgSendMessage($chatId, "❌ Failed to prepare temp directory.");
@@ -2073,9 +2087,15 @@ final class QBittorrentBot
         ));
         $beforeMsgIds = count($this->torrServerMsgIds);
         $this->torrServerMsgIds = array_intersect_key($this->torrServerMsgIds, $liveHashSet);
+        $beforePending = count($this->pendingTorrents);
+        $this->pendingTorrents = array_intersect_key($this->pendingTorrents, $liveHashSet);
 
-        if (count($this->notifiedTorrHashes) !== $beforeNotified || count($this->torrServerMsgIds) !== $beforeMsgIds) {
-            $this->logger->info("Pruned TorrServer state: notifiedTorrHashes {$beforeNotified} -> " . count($this->notifiedTorrHashes) . ", torrServerMsgIds {$beforeMsgIds} -> " . count($this->torrServerMsgIds));
+        if (
+            count($this->notifiedTorrHashes) !== $beforeNotified ||
+            count($this->torrServerMsgIds) !== $beforeMsgIds ||
+            count($this->pendingTorrents) !== $beforePending
+        ) {
+            $this->logger->info("Pruned TorrServer state: notifiedTorrHashes {$beforeNotified} -> " . count($this->notifiedTorrHashes) . ", torrServerMsgIds {$beforeMsgIds} -> " . count($this->torrServerMsgIds) . ", pendingTorrents {$beforePending} -> " . count($this->pendingTorrents));
             $this->saveState();
         }
 

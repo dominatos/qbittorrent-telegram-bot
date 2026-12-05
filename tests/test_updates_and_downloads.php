@@ -249,6 +249,36 @@ TestHarness::test('finalizeDownload reports destination directory creation failu
     TestHarness::assertStringContains('Failed to create destination directory', $lastSend['post']['text'] ?? '');
 });
 
+TestHarness::test('finalizeDownload handles long filenames via short staging name', function () use ($mock): void {
+    $mock->setRoutes([
+        'POST /tg/bot/getFile' => ['status' => 200, 'body' => json_encode(['ok' => true, 'result' => ['file_path' => 'docs/test.torrent']])],
+        'GET /tg/file/docs/test.torrent' => ['status' => 200, 'body' => 'd8:announce0:e'],
+        'POST /tg/bot/sendMessage' => ['status' => 200, 'body' => json_encode(['ok' => true, 'result' => ['message_id' => 72]])],
+        'POST /api/v2/torrents/add' => ['status' => 200, 'body' => 'Ok.'],
+    ]);
+    ['bot' => $bot, 'tmp' => $tmp] = TestHarness::createBot(['notification_cleanup_time' => 60], $mock->baseUrl);
+    TestHarness::setProp($bot, 'qbCookie', 'noauth');
+    TestHarness::setProp($bot, 'pendingDownloads', [
+        1001 => ['type' => 'file', 'file_id' => 'fid1', 'name' => str_repeat('a', 250) . '.torrent', 'disk_idx' => 0, 'user_id' => 1001, 'expires' => time() + 300],
+    ]);
+
+    TestHarness::call($bot, 'finalizeDownload', [1001, $tmp . '/disk1/movies']);
+    $lastSend = end($mock->getRequests());
+    TestHarness::assertStringContains('Torrent added', $lastSend['post']['text'] ?? '');
+});
+
+TestHarness::test('checkTorrServer prunes pendingTorrents for removed hashes', function () use ($mock): void {
+    $mock->setRoutes([
+        'POST /torrents' => ['status' => 200, 'body' => '[]'],
+    ]);
+    ['bot' => $bot] = TestHarness::createBot(['torrserver_enabled' => true], $mock->baseUrl);
+    TestHarness::setProp($bot, 'pendingTorrents', ['stale1' => ['attempts' => 2, 'first_seen' => time() - 100]]);
+    TestHarness::setProp($bot, 'notifiedTorrHashes', []);
+
+    TestHarness::call($bot, 'checkTorrServer');
+    TestHarness::assertSame([], TestHarness::getProp($bot, 'pendingTorrents'));
+});
+
 TestHarness::test('checkPendingLimits applies limit and clears entry when torrent appears', function () use ($mock): void {
     $mock->setRoutes([
         'GET /api/v2/torrents/info' => ['status' => 200, 'body' => json_encode([['hash' => 'lim1']])],

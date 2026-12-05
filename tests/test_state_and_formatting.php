@@ -54,7 +54,7 @@ TestHarness::test('saveState and loadState round-trip persisted state', function
 TestHarness::test('loadState handles missing and corrupt state files gracefully', function (): void {
     ['bot' => $bot, 'tmp' => $tmp, 'logger' => $logger] = TestHarness::createBot();
     TestHarness::call($bot, 'loadState');
-    TestHarness::assertSame([], TestHarness::getProp($bot, 'knownChatIds'));
+    TestHarness::assertSame([1001], TestHarness::getProp($bot, 'knownChatIds'));
 
     file_put_contents($tmp . '/bot_state.json', '{invalid-json');
     TestHarness::call($bot, 'loadState');
